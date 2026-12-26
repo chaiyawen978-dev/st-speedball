@@ -4,6 +4,7 @@
 (() => {
     const MODULE = 'speedBall';
     const IMGK = 'sb-img';           // 自己的图片存在 localStorage（太大放不进酒馆设置）
+    const SNDK = 'sb-snd';           // 自己上传的提示音
     const DEF = {
         on: true,                    // 显示悬浮球
         x: -1, y: -1,                // 位置（-1 = 右边中间）
@@ -12,7 +13,10 @@
         look: 'auto',                // auto 跟随白天黑夜 / light / dark
         unit: 'cs',                  // cs 字/秒 · tok 约 token/秒
         showIdle: 'last',            // 不生成时球上显示：last 上次速度 / icon 只显示图标
-        nVib: true, nSnd: true, nToast: true, nGlow: true, nSys: false,
+        vib: 'off',                  // 震动：off 不震 / tap 轻一下 / two 两下 / long 长一下 / beat 心跳
+        snd: 'drop',                 // 提示音：见 SOUNDS；custom = 自己上传的
+        vol: 0.7,                    // 音量
+        nSnd: true, nToast: true, nGlow: true, nSys: false,
         nOnlyHidden: false,          // 只在切到别的 App / 别的页面时提醒
         nStopped: false,             // 手动停止也提醒
         hist: [],                    // 最近 20 次：{t, chars, sec, cps, ttf, api, preset}
@@ -23,11 +27,13 @@
         if (!all[MODULE] || typeof all[MODULE] !== 'object') all[MODULE] = {};
         const s = all[MODULE];
         for (const k of Object.keys(DEF)) if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(DEF[k]));
+        if ('nVib' in s) delete s.nVib; // 1.0.0 的「震动」开关不要了，改成 vib（默认不震）
         return s;
     };
     const save = () => { try { ctx().saveSettingsDebounced(); } catch (e) { } };
     const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     const img = () => { try { return localStorage.getItem(IMGK) || ''; } catch (e) { return ''; } };
+    const hasSnd = () => { try { return !!localStorage.getItem(SNDK); } catch (e) { return false; } };
     const isDark = () => {
         const s = S();
         if (s.look === 'light') return false;
@@ -88,20 +94,44 @@
     }
 
     /* ================= 提醒 ================= */
+    /* 提示音：全部用代码合成，不用下载声音文件；也可以上传自己的（比如自己录的微信提示音） */
     let actx = null;
-    function ding() {
+    const AC = () => { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); return actx; };
+    // 一个音：频率 f、开始 d 秒、长 len 秒、形状 type、音量 g、可以滑音到 f2
+    function tone(f, d, len, type, g, f2) {
+        const a = AC(), t = a.currentTime + d, o = a.createOscillator(), v = a.createGain();
+        o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+        if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + len * 0.6);
+        const peak = Math.max(0.0002, (g || 0.25) * (+S().vol || 0.7));
+        v.gain.setValueAtTime(0.0001, t); v.gain.exponentialRampToValueAtTime(peak, t + 0.012); v.gain.exponentialRampToValueAtTime(0.0001, t + len);
+        o.connect(v); v.connect(a.destination); o.start(t); o.stop(t + len + 0.05);
+    }
+    const SOUNDS = {
+        drop: ['水滴（像微信）', () => { tone(1250, 0, 0.16, 'sine', 0.32, 1900); tone(1650, 0.11, 0.22, 'sine', 0.24, 2300); }],
+        dingdong: ['叮咚', () => { tone(1318.5, 0, 0.55, 'sine', 0.26); tone(1046.5, 0.2, 0.75, 'sine', 0.24); }],
+        ding: ['清脆叮', () => { tone(2093, 0, 0.5, 'sine', 0.22); tone(4186, 0, 0.25, 'sine', 0.05); }],
+        bubble: ['气泡', () => { tone(400, 0, 0.12, 'sine', 0.35, 1100); }],
+        tri: ['三连音', () => { tone(1046.5, 0, 0.16, 'triangle', 0.22); tone(1318.5, 0.1, 0.16, 'triangle', 0.22); tone(1568, 0.2, 0.3, 'triangle', 0.22); }],
+        marimba: ['木琴', () => { tone(784, 0, 0.35, 'sine', 0.3); tone(1568, 0, 0.12, 'sine', 0.08); tone(1046.5, 0.14, 0.45, 'sine', 0.28); tone(2093, 0.14, 0.12, 'sine', 0.07); }],
+        bell: ['门铃', () => { tone(659.3, 0, 0.9, 'sine', 0.26); tone(523.3, 0.42, 1.1, 'sine', 0.26); }],
+        soft: ['轻柔', () => { tone(880, 0, 0.7, 'sine', 0.14); tone(1108.7, 0.08, 0.7, 'sine', 0.1); }],
+    };
+    let snd0 = null;
+    function playSound(key) {
+        key = key || S().snd;
         try {
-            actx = actx || new (window.AudioContext || window.webkitAudioContext)();
-            if (actx.state === 'suspended') actx.resume();
-            const t = actx.currentTime;
-            [[880, 0], [1318.5, 0.12]].forEach(([f, d]) => {
-                const o = actx.createOscillator(), g = actx.createGain();
-                o.type = 'sine'; o.frequency.value = f;
-                g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.18, t + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.45);
-                o.connect(g); g.connect(actx.destination); o.start(t + d); o.stop(t + d + 0.5);
-            });
+            if (key === 'custom') {
+                const u = (() => { try { return localStorage.getItem(SNDK) || ''; } catch (e) { return ''; } })();
+                if (!u) return;
+                if (snd0) { try { snd0.pause(); } catch (e) { } }
+                snd0 = new Audio(u); snd0.volume = Math.max(0, Math.min(1, +S().vol || 0.7)); snd0.play().catch(() => { });
+                return;
+            }
+            (SOUNDS[key] || SOUNDS.drop)[1]();
         } catch (e) { }
     }
+    const VIBS = { off: ['不震', null], tap: ['轻一下', [40]], two: ['两下', [50, 80, 50]], long: ['长一下', [300]], beat: ['心跳', [60, 90, 120]] };
+    function vibrate(key) { const p = (VIBS[key || S().vib] || VIBS.off)[1]; if (!p) return; try { navigator.vibrate && navigator.vibrate(p); } catch (e) { } }
     // 手机浏览器要先有一次触摸才允许出声：第一次碰屏幕时把声音解锁
     const unlock = () => { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch (e) { } };
     document.addEventListener('pointerdown', unlock, { once: true, capture: true });
@@ -109,8 +139,8 @@
         const s = S();
         if (s.nOnlyHidden && !document.hidden) { if (s.nGlow) glow(); return; }
         const msg = `生成完了 · ${rec.chars} 字 · ${rec.sec}s · ${fmt(rec.cps)} ${unitTx()}`;
-        if (s.nVib) { try { navigator.vibrate && navigator.vibrate([60, 60, 60]); } catch (e) { } }
-        if (s.nSnd) ding();
+        vibrate();
+        if (s.nSnd) playSound();
         if (s.nToast) { try { toastr.info(msg, '', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } }
         if (s.nGlow) glow();
         if (s.nSys) { try { if ('Notification' in window && Notification.permission === 'granted') new Notification('酒馆', { body: msg, silent: !s.nSnd }); } catch (e) { } }
@@ -263,10 +293,16 @@
                 + `<div class="sb-line"><span>颜色</span>${seg('look', [['auto', '跟随'], ['light', '白'], ['dark', '黑']])}</div>`
                 + `<div class="sb-line"><span>单位</span>${seg('unit', [['cs', '字/秒'], ['tok', '约 token/秒']])}</div>`
                 + `<div class="sb-line"><span>平时显示</span>${seg('showIdle', [['last', '上次速度'], ['icon', '只要图标']])}</div>`
-                + `<div class="sb-gh">生成完提醒（每个单独开关）</div>`
-                + sw('nVib', '震动') + sw('nSnd', '叮一声') + sw('nToast', '顶部提示条') + sw('nGlow', '球闪一下') + sw('nSys', '系统通知（要先允许）') + sw('nOnlyHidden', '只在切走的时候提醒') + sw('nStopped', '手动停止也提醒')
+                + `<div class="sb-gh">提示音（点一下就试听）</div>`
+                + sw('nSnd', '生成完响一声')
+                + `<div class="sb-snds">${Object.entries(SOUNDS).map(([k, v]) => `<button type="button" data-snd="${k}" class="${s.snd === k ? 'on' : ''}">${v[0]}</button>`).join('')}<button type="button" data-snd="custom" class="${s.snd === 'custom' ? 'on' : ''}">${hasSnd() ? '我的提示音' : '＋ 上传提示音'}</button></div>`
+                + (hasSnd() ? `<div class="sb-line"><button type="button" class="sb-lnk" data-act="sndup">换一个提示音</button><button type="button" class="sb-lnk" data-act="sndrm">删掉我的提示音</button></div>` : '')
+                + `<div class="sb-line"><span>音量</span><input type="range" min="0.05" max="1" step="0.05" data-k="vol" value="${s.vol}"><b>${Math.round(s.vol * 100)}%</b></div>`
+                + `<div class="sb-gh">震动</div><div class="sb-line">${seg('vib', Object.entries(VIBS).map(([k, v]) => [k, v[0]]))}</div>`
+                + `<div class="sb-gh">其他提醒（每个单独开关）</div>`
+                + sw('nToast', '顶部提示条') + sw('nGlow', '球闪一下') + sw('nSys', '系统通知（要先允许）') + sw('nOnlyHidden', '只在切走的时候提醒') + sw('nStopped', '手动停止也提醒')
                 + `<div class="sb-line"><button type="button" class="sb-lnk" data-act="test">试一下提醒</button><button type="button" class="sb-lnk" data-act="hide">隐藏悬浮球</button></div>`
-                + `<input type="file" accept="image/*" class="sb-file" style="display:none">`;
+                + `<input type="file" accept="image/*" class="sb-file" style="display:none"><input type="file" accept="audio/*" class="sb-sndfile" style="display:none">`;
         }
         card.innerHTML = `<div class="sb-hd"><div class="sb-tabs">${tabs}</div><button type="button" class="sb-x" aria-label="关闭">✕</button></div><div class="sb-bd">${body}</div>`;
         placeCard();
@@ -287,7 +323,13 @@
             try { toastr.success((d.pick === 'prof' ? '连接配置：' : '预设：') + t.textContent.replace('✓', '').trim(), '', { timeOut: 1500, positionClass: 'toast-top-center' }); } catch (x) { }
             return;
         }
-        if (d.seg) { s[d.seg] = d.v; save(); paint(); renderPanel(); return; }
+        if (d.seg) { s[d.seg] = d.v; save(); paint(); renderPanel(); if (d.seg === 'vib') vibrate(d.v); return; }
+        if (d.snd) {
+            if (d.snd === 'custom' && !hasSnd()) { panel.querySelector('.sb-sndfile').click(); return; }
+            s.snd = d.snd; save(); playSound(d.snd); panel.querySelectorAll('[data-snd]').forEach(b => b.classList.toggle('on', b === t)); return;
+        }
+        if (d.act === 'sndup') { panel.querySelector('.sb-sndfile').click(); return; }
+        if (d.act === 'sndrm') { try { localStorage.removeItem(SNDK); } catch (x) { } if (s.snd === 'custom') s.snd = 'drop'; save(); renderPanel(); return; }
         if (d.act === 'clr') { s.hist = []; save(); paint(); renderPanel(); return; }
         if (d.act === 'test') { notify({ chars: 123, sec: 4.2, cps: 29.3 }); return; }
         if (d.act === 'hide') { s.on = false; save(); syncSettingsBox(); rmBall(); try { toastr.info('悬浮球已隐藏，扩展面板「悬浮出字」或魔法棒里可以再打开', '', { timeOut: 3000 }); } catch (x) { } return; }
@@ -299,6 +341,14 @@
         if (t.classList.contains('sb-file')) {
             const f = t.files && t.files[0]; if (!f) return;
             shrink(f, u => { try { localStorage.setItem(IMGK, u); } catch (x) { try { toastr.error('图片太大，存不下'); } catch (y) { } return; } paint(); renderPanel(); });
+            return;
+        }
+        if (t.classList.contains('sb-sndfile')) {
+            const f = t.files && t.files[0]; if (!f) return;
+            if (f.size > 1.5 * 1024 * 1024) { try { toastr.error('提示音太大了，换一个 1.5MB 以内的短音频'); } catch (x) { } return; }
+            const r = new FileReader();
+            r.onload = () => { try { localStorage.setItem(SNDK, r.result); } catch (x) { try { toastr.error('存不下，换一个更短的音频'); } catch (y) { } return; } s.snd = 'custom'; save(); renderPanel(); playSound('custom'); };
+            r.readAsDataURL(f);
             return;
         }
         if (t.type === 'checkbox' && t.dataset.k) {
@@ -315,7 +365,7 @@
         }
         if (t.type === 'range' && t.dataset.k) {
             s[t.dataset.k] = +t.value; save();
-            const b = t.parentNode.querySelector('b'); if (b) b.textContent = t.dataset.k === 'alpha' ? Math.round(t.value * 100) + '%' : t.value;
+            const b = t.parentNode.querySelector('b'); if (b) b.textContent = (t.dataset.k === 'alpha' || t.dataset.k === 'vol') ? Math.round(t.value * 100) + '%' : t.value;
             placeBall(); paint();
         }
     }
