@@ -1,0 +1,12 @@
+{
+    "display_name": "悬浮出字",
+    "loading_order": 40,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "chaiyawen978-dev",
+    "version": "1.0.0",
+    "homePage": "https://github.com/chaiyawen978-dev/st-speedball",
+    "auto_update": true
+}
