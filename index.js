@@ -123,20 +123,44 @@
         run.active = false; clearInterval(tick); wakeOff();
         const now = Date.now();
         // 没开流式：整段一起到，用最后一楼的字数
-        if (!run.first) {
+        if (!run.first && !run.ext) {
             try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user && (c.length > run.cLen || m.mes !== run.cMes)) { run.len = Math.max(0, visibleLen(m.mes) - run.base); if (run.len) { run.first = now; run.last = now; } } } catch (e) { }
         }
         const sec = run.first ? outSec(run.first, run.last, run.start) : 0;
-        const rec = { t: now, chars: run.len, sec: Math.round(sec * 10) / 10, cps: sec ? run.len / sec : 0, ttf: run.first ? Math.round((run.first - run.start) / 100) / 10 : 0, all: Math.round((now - run.start) / 100) / 10, stopped: run.stopped };
+        const rec = { t: now, chars: run.len, sec: Math.round(sec * 10) / 10, cps: sec ? run.len / sec : 0, ttf: run.first ? Math.round((run.first - run.start) / 100) / 10 : 0, all: Math.round((now - run.start) / 100) / 10, stopped: run.stopped, ...(run.src ? { src: run.src } : {}) };
         run.last = now;
         if (rec.chars > 0) { const s = S(); s.hist.unshift(rec); s.hist = s.hist.slice(0, 30); addDay(rec); save(); }
-        if (retryCheck(rec)) { if (sheet) refreshPage(); return; }
+        if (!run.ext && retryCheck(rec)) { if (sheet) refreshPage(); return; }
         rt.n = 0;
         run.doneAt = now; paint();
         setTimeout(paint, 4100); // 完成的那条显示 4 秒再缩回小球
         if (rec.chars > 0 && (!run.stopped || S().nStopped)) notify(rec);
         if (sheet) refreshPage();
     }
+
+    /* ================= 别的插件的生成（捡手机等）也走悬浮球 ================= */
+    // 用法：SpeedBall.ext.start('捡手机') → 有流式就 SpeedBall.ext.token(已收到的全文) → SpeedBall.ext.end(最后的文字 / null 表示失败)
+    // 同时有好几个请求时合成一次：第一个开始计时，最后一个结束才停
+    let extN = 0, extDone = 0;
+    const ext = {
+        start(src) {
+            if (extN++ === 0) {
+                if (run.active && !run.ext) { extN = 0; return false; } // 酒馆正文正在生成：不打断它
+                extDone = 0; onStart('ext'); run.ext = true; run.src = String(src || '');
+            }
+            return true;
+        },
+        token(text) { if (!run.ext || !run.active) return; onToken(text); if (extDone) run.len = extDone + run.len; },
+        end(text) {
+            if (!run.ext || extN <= 0) return;
+            const L = text ? visibleLen(String(text)) : 0;
+            extDone += L; run.len = Math.max(run.len, extDone);
+            if (L) { const n = Date.now(); if (!run.first) run.first = n; run.last = n; }
+            if (--extN > 0) return;
+            if (!extDone) run.stopped = true;
+            onEnded(); run.ext = false; run.src = '';
+        },
+    };
 
     /* ================= 今日统计 ================= */
     const dayKey = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
@@ -153,7 +177,7 @@
     const stopGen = () => { try { const c = ctx(); if (c.stopGeneration) return c.stopGeneration(); } catch (e) { } try { document.getElementById('mes_stop').click(); } catch (e) { } };
     function waitCheck() {
         const s = S();
-        if (!s.rtOn || !run.active || run.first || rt.busy) return;
+        if (!s.rtOn || !run.active || run.ext || run.first || rt.busy) return;
         if (elapsed() >= (+s.rtWait || 60)) { rt.busy = true; run.why = `等了 ${Math.round(elapsed())} 秒还没出字`; run.stopped = true; stopGen(); }
     }
     // 生成结束后判断要不要重试；要的话返回 true
@@ -235,7 +259,7 @@
         const msg = `用时 ${secTx(rec.all || rec.sec)} · ${rec.chars} 字 · ${fmt(rec.cps)} ${unitTx()}`;
         vibrate();
         if (s.nSnd) playSound();
-        if (s.nToast) { try { toastr.info(msg, '生成完了', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } }
+        if (s.nToast) { try { toastr.info(msg, rec.src ? rec.src + '生成完了' : '生成完了', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } }
         if (s.nGlow) glow();
         if (s.nSys) { try { if ('Notification' in window && Notification.permission === 'granted') new Notification('酒馆', { body: msg, silent: !s.nSnd }); } catch (e) { } }
     }
@@ -888,7 +912,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
         mkBall(); settingsBox(); wandItem();
         window.addEventListener('resize', () => { placeBall(); });
         let n = 0; const t = setInterval(() => { settingsBox(); wandItem(); if (ball && !ball.isConnected) { ball = null; mkBall(); } if (++n % 5 === 0) paint(); }, 1000);
-        window.SpeedBall = { open: openSheet, close: closeSheet, notify, run };
+        window.SpeedBall = { open: openSheet, close: closeSheet, notify, run, ext };
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();
