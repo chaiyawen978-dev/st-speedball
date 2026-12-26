@@ -26,6 +26,8 @@
         nOnlyHidden: false,          // 只在切到别的 App / 别的页面时提醒
         nStopped: false,             // 手动停止也提醒
         hist: [],                    // 最近 20 次：{t, chars, sec, cps, ttf, api, preset}
+        wake: true,                  // 生成时不息屏
+        pings: [],                   // 连接测试记录：{t, ok, ms, msg}
     };
     const ctx = () => { try { return SillyTavern.getContext(); } catch (e) { return {}; } };
     const S = () => {
@@ -104,6 +106,7 @@
         try { const c = ctx().chat || [], m = c[c.length - 1]; run.cLen = c.length; run.cMes = m ? m.mes : ''; } catch (e) { run.cLen = 0; run.cMes = ''; }
         Object.assign(run, { active: true, quiet: false, start: Date.now(), first: 0, last: 0, len: 0, base, stopped: false, live: 0, doneAt: 0 });
         clearInterval(tick); tick = setInterval(() => { paint(); waitCheck(); }, 100); // 没出字也每 0.1 秒走一次秒数
+        wakeOn();
         paint();
     }
     function onToken(text) {
@@ -117,7 +120,7 @@
     function onEnded() {
         if (run.quiet) { run.quiet = false; return; }
         if (!run.active) return;
-        run.active = false; clearInterval(tick);
+        run.active = false; clearInterval(tick); wakeOff();
         const now = Date.now();
         // 没开流式：整段一起到，用最后一楼的字数
         if (!run.first) {
@@ -260,6 +263,82 @@
         sel.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    /* ================= 生成时不息屏 ================= */
+    let wl = null, wlVid = null, wlWant = false;
+    async function wakeOn() {
+        if (!S().wake) return;
+        wlWant = true;
+        try { if (navigator.wakeLock && !wl) { wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => { wl = null; }); return; } } catch (e) { }
+        // 没有 Wake Lock 的浏览器 / 套壳：放一段看不见的静音视频，屏幕就不会暗
+        try {
+            if (!wlVid) {
+                const c = document.createElement('canvas'); c.width = c.height = 2; const g = c.getContext('2d');
+                let n = 0; setInterval(() => { if (wlWant) { g.fillStyle = n++ % 2 ? '#000' : '#010101'; g.fillRect(0, 0, 2, 2); } }, 1000);
+                wlVid = document.createElement('video'); wlVid.muted = true; wlVid.playsInline = true; wlVid.setAttribute('playsinline', ''); wlVid.loop = true;
+                wlVid.style.cssText = 'position:fixed;left:-10px;top:-10px;width:1px;height:1px;opacity:0;pointer-events:none';
+                wlVid.srcObject = c.captureStream(1); document.body.appendChild(wlVid);
+            }
+            await wlVid.play();
+        } catch (e) { }
+    }
+    function wakeOff() {
+        wlWant = false;
+        try { if (wl) { wl.release(); wl = null; } } catch (e) { }
+        try { if (wlVid) wlVid.pause(); } catch (e) { }
+    }
+    // 切回来时系统会收回常亮，还在生成就重新要
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && wlWant && run.active) { wl = null; wakeOn(); } });
+
+    /* ================= 参数快调 ================= */
+    const PARAMS = () => {
+        const a = curApi();
+        if (a === 'openai') return [['temp', '温度', '#temp_openai'], ['len', '回复长度', '#openai_max_tokens'], ['ctx', '上下文长度', '#openai_max_context']];
+        const t = a === 'novel' ? '#temp_novel' : a === 'kobold' ? '#temp' : '#temp_textgenerationwebui';
+        return [['temp', '温度', t], ['len', '回复长度', '#amount_gen'], ['ctx', '上下文长度', '#max_context']];
+    };
+    const unlockEl = () => document.getElementById(curApi() === 'openai' ? 'oai_max_context_unlocked' : 'max_context_unlocked');
+    function setStVal(el, v) {
+        if (!el) return;
+        const $ = window.jQuery || window.$;
+        if ($) $(el).val(v).trigger('input').trigger('change');
+        else { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+        try { ctx().saveSettingsDebounced(); } catch (x) { }
+    }
+    function paramRow([k, name, sel]) {
+        const el = document.querySelector(sel);
+        if (!el) return `<div class="sb-cell sb-empty">${name}：这个 API 没有</div>`;
+        const min = +el.min || 0, step = +el.step || 1;
+        let max = +el.max || 100;
+        if (k === 'len') max = Math.min(max, 32768);
+        const v = +el.value;
+        return `<div class="sb-prm"><div class="sb-prm-h"><span>${name}</span><input type="number" class="sb-pn" data-prm="${esc(sel)}" min="${min}" max="${+el.max || max}" step="${step}" value="${v}"></div>
+<input type="range" data-prm="${esc(sel)}" min="${min}" max="${max}" step="${step}" value="${Math.min(v, max)}"></div>`;
+    }
+
+    /* ================= 连接测试 ================= */
+    let pinging = false;
+    async function ping() {
+        if (pinging) return; pinging = true; if (sheet) refreshPage();
+        const c = ctx(), t0 = performance.now();
+        let rec;
+        try {
+            const job = typeof c.generateRaw === 'function'
+                ? c.generateRaw({ prompt: 'Reply with just: OK', responseLength: 16 })
+                : c.generateQuietPrompt({ quietPrompt: 'Reply with just: OK', responseLength: 16 });
+            const out = await Promise.race([job, new Promise((_, no) => setTimeout(() => no(new Error('60 秒没有回应')), 60000))]);
+            const ms = Math.round(performance.now() - t0);
+            const txt = String(out ?? '').trim();
+            rec = txt ? { t: Date.now(), ok: true, ms, msg: txt.slice(0, 40) } : { t: Date.now(), ok: false, ms, msg: '通了，但回了空白' };
+        } catch (e) {
+            rec = { t: Date.now(), ok: false, ms: Math.round(performance.now() - t0), msg: String(e?.message || e || '出错了').replace(/^Error:\s*/, '').slice(0, 80) };
+        }
+        const s = S(); s.pings = [rec, ...(s.pings || [])].slice(0, 10); save();
+        pinging = false;
+        try { toastr[rec.ok ? 'success' : 'error'](rec.ok ? `${rec.ms} 毫秒` : rec.msg, rec.ok ? '连接正常' : '连不上', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (x) { }
+        if (sheet) refreshPage();
+    }
+    const pingTx = () => { if (pinging) return '正在测…'; const p = (S().pings || [])[0]; return p ? (p.ok ? `✓ ${p.ms} 毫秒` : '✗ 连不上') : '还没测过'; };
+
     /* ================= 悬浮球 ================= */
     let ball = null, sheet = null;
     const IC = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 13l3.5-3.5"/><path d="M10 3h4"/></svg>';
@@ -388,6 +467,10 @@
         look: SVG('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
         stats: SVG('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
         stream: SVG('<path d="M3 8c3-3 6 3 9 0s6 3 9 0M3 16c3-3 6 3 9 0s6 3 9 0"/>'),
+        quick: SVG('<path d="M13 3L5 13h6l-1 8 8-10h-6z"/>'),
+        params: SVG('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
+        ping: SVG('<path d="M5 12.5a10 10 0 0114 0M8 15.5a6 6 0 018 0"/><circle cx="12" cy="19" r="1.2"/>'),
+        wake: SVG('<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>'),
         today: SVG('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
         retry: SVG('<path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/>'),
         ctrl: SVG('<path d="M9 11V5.5a1.5 1.5 0 013 0V11M12 10V4.5a1.5 1.5 0 013 0V11M15 10.5V7a1.5 1.5 0 013 0v7a6 6 0 01-6 6h-1a6 6 0 01-4.6-2.2L4 14.5a1.5 1.5 0 012.3-1.9L9 15V11"/>'),
@@ -402,12 +485,10 @@
         { id: 'today', name: '今日统计', note: () => { const d = (S().days || {})[dayKey(Date.now())]; return d ? `今天 ${d.n} 次 · ${d.chars} 字` : '今天还没生成'; } },
         { id: 'retry', name: '卡住自动重试', note: () => S().rtOn ? `已开 · 等 ${S().rtWait} 秒` : '已关闭' },
         { id: 'ctrl', name: '生成控制', note: () => { const s = S(), n = k => (ACTS.find(a => a[0] === k) || ['', '—'])[1]; return `长按${n(s.gLong)}`; } },
-        { id: 'stream', name: '流式输出', note: () => { const e = streamEl(); return e ? (e.checked ? '已开' : '已关') : '这个 API 没有'; } },
+        { id: 'quick', name: '快捷设置', note: () => { const e = streamEl(); return `${e ? (e.checked ? '流式开' : '流式关') + ' · ' : ''}${pingTx()}`; } },
         { id: 'preset', name: '预设', note: () => '点一下直接换' },
         { id: 'prof', name: '连接配置', note: () => '点一下直接换' },
-        { id: 'speed', name: '出字记录', note: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)}` : '还没有记录'; } },
-        { id: 'sound', name: '提示音', note: () => { const s = S(); return !s.nSnd ? '已关闭' : s.snd === 'custom' ? '我的提示音' : (SOUNDS[s.snd] || SOUNDS.drop)[0]; } },
-        { id: 'vib', name: '震动', note: () => (VIBS[S().vib] || VIBS.off)[0] },
+        { id: 'sound', name: '提醒', note: () => { const s = S(); return (!s.nSnd ? '没声音' : s.snd === 'custom' ? '我的提示音' : (SOUNDS[s.snd] || SOUNDS.drop)[0]) + ' · ' + (VIBS[s.vib] || VIBS.off)[0]; } },
         { id: 'look', name: '悬浮球', note: () => ({ auto: '跟随白天黑夜', light: '白色', dark: '黑色' })[S().look] || '' },
     ];
     const sw = (k, t, on) => `<label class="sb-cell sb-sw"><span>${t}</span><input type="checkbox" data-k="${k}" ${on ? 'checked' : ''}><i></i></label>`;
@@ -416,7 +497,33 @@
         home: {
             title: () => '悬浮出字',
             sub: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)} · ${fmt(h.cps)} ${unitTx()} · ${h.chars} 字` : '生成一次就有记录了'; },
-            body: () => `<div class="sb-h2">功能</div><div class="sb-grid">${MODULES.map(m => `<button type="button" class="sb-tile" data-go="${m.id}"><span class="sb-ti">${I[m.id] || ''}</span><b>${m.name}</b><small>${esc(m.note())}</small></button>`).join('')}</div>`,
+            body: () => { return `<div class="sb-h2">功能</div><div class="sb-grid">${MODULES.map(m => `<button type="button" class="sb-tile" data-go="${m.id}"><span class="sb-ti">${I[m.id] || ''}</span><b>${m.name}</b><small>${esc(m.note())}</small></button>`).join('')}</div>`; },
+        },
+        quick: {
+            title: () => '快捷设置', sub: () => apiName(curApi()) + ' · 流式、不息屏、连接测试、参数',
+            body: () => { const e = streamEl(), u = unlockEl(), L = S().pings || [], p = L[0]; return `<div class="sb-card">${e ? `<label class="sb-cell sb-sw"><span>流式输出</span><input type="checkbox" data-stream="1" ${e.checked ? 'checked' : ''}><i></i></label>` : '<div class="sb-cell sb-empty">现在这个 API 没有流式开关</div>'}${sw('wake', '生成时不息屏', S().wake)}</div>
+<div class="sb-foot">流式：中转开流式容易断就关掉。不息屏：生成时屏幕常亮，生成完恢复。</div>
+<div class="sb-h3">连接测试</div><div class="sb-card sb-quick"><div class="sb-cell"><span>${p ? (p.ok ? '✓ 正常' : '✗ 连不上') + `<small class="sb-pmsg">${esc(p.msg)} · ${new Date(p.t).toTimeString().slice(0, 5)}</small>` : '还没测过'}</span><em>${pinging ? '正在测…' : p ? p.ms + ' 毫秒' : ''}</em><button type="button" class="sb-mini" data-act="ping">${pinging ? '测试中' : '测一下'}</button></div></div>
+<div class="sb-foot">用现在的连接发一句很短的话（最多 16 个 token，不写进聊天），毫秒是整句回来的时间。</div>
+<div class="sb-h3">参数</div><div class="sb-card">${PARAMS().map(paramRow).join('')}</div>
+${u ? `<div class="sb-card" style="margin-top:10px"><label class="sb-cell sb-sw"><span>解锁上下文长度</span><input type="checkbox" data-unlock="1" ${u.checked ? 'checked' : ''}><i></i></label></div>` : ''}
+<div class="sb-foot">和酒馆左边面板是同一处设置，拖一下就生效；要写进预设文件，在酒馆里点「保存预设」。</div>`; },
+        },
+        params: {
+            title: () => '参数快调', sub: () => apiName(curApi()) + ' · 拖一下就生效',
+            body: () => { const u = unlockEl(); return `<div class="sb-card">${PARAMS().map(paramRow).join('')}</div>
+${u ? `<div class="sb-card" style="margin-top:10px"><label class="sb-cell sb-sw"><span>解锁上下文长度</span><input type="checkbox" data-unlock="1" ${u.checked ? 'checked' : ''}><i></i></label></div>` : ''}
+<div class="sb-foot">和酒馆左边面板里是同一处设置，改了马上用上。要写进预设文件，在酒馆里点「保存预设」。上下文拉不到更大时，打开「解锁上下文长度」。</div>`; },
+        },
+        ping: {
+            title: () => '连接测试', sub: () => '用现在的连接发一句很短的话，看通不通、多快',
+            body: () => { const L = S().pings || []; return `<button type="button" class="sb-btn sb-pingbtn" data-act="ping" style="margin-top:0">${pinging ? '正在测…' : '测一下'}</button>
+<div class="sb-h3">最近的结果</div><div class="sb-card">${L.length ? L.map(p => `<div class="sb-cell"><span>${p.ok ? '✓ 正常' : '✗ 连不上'}<small class="sb-pmsg">${esc(p.msg)}</small></span><em>${p.ms} 毫秒 · ${new Date(p.t).toTimeString().slice(0, 5)}</em></div>`).join('') : '<div class="sb-cell sb-empty">还没测过</div>'}</div>
+<div class="sb-foot">毫秒是从发出去到整句回来的时间。会用掉一点点额度（最多 16 个 token），不会写进聊天。</div>`; },
+        },
+        wake: {
+            title: () => '不息屏', sub: () => '生成时屏幕常亮，生成完恢复',
+            body: () => `<div class="sb-card">${sw('wake', '生成时不息屏', S().wake)}</div><div class="sb-foot">手机息屏后浏览器会掐断网络，流式回复就断了。开着这个，生成的时候屏幕不会自己暗下去；生成完、停止或者出错，马上恢复正常。</div>`,
         },
         preset: {
             title: () => '预设', sub: () => apiName(curApi()) + ' · 点一下直接换上',
@@ -538,6 +645,8 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             },
         },
     };
+    // 提示音和震动放在同一页
+    { const o = PAGES.sound.body, t = PAGES.sound.title; PAGES.sound.title = () => '提醒'; PAGES.sound.body = () => o() + `<div class="sb-h3">震动</div><div class="sb-card">${Object.entries(VIBS).map(([k, v]) => `<button type="button" class="sb-cell sb-pick${S().vib === k ? ' on' : ''}" data-vib="${k}"><span>${v[0]}</span><em>✓</em></button>`).join('')}</div><div class="sb-foot">有些手机或浏览器不支持网页震动。</div>`; }
     function liveCard() {
         if (run.active) {
             const sec = elapsed();
@@ -592,7 +701,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
     function refreshPage() {
         if (!sheet) return;
         const sc = sheet.querySelector('.sb-scroll'), top = sc.scrollTop, id = stack[stack.length - 1];
-        if (id === 'preset' || id === 'prof') return; // 列表页不打断搜索
+        if (id === 'preset' || id === 'prof' || id === 'params' || (id === 'quick' && !pinging && document.activeElement?.type === 'range')) return; // 列表页不打断搜索；拖滑条时不重画
         const P = PAGES[id] || PAGES.home, pg = sheet.querySelector('.sb-page');
         pg.innerHTML = `<h1 class="sb-h1">${esc(P.title())}</h1><div class="sb-subt">${esc(P.sub())}</div>${P.body()}`;
         sc.scrollTop = top;
@@ -637,6 +746,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             s.snd = d.snd; save(); playSound(d.snd);
             sheet.querySelectorAll('[data-snd]').forEach(b => b.classList.toggle('on', b === t)); return;
         }
+        if (d.act === 'ping') { ping(); return; }
         if (d.act === 'clr') { s.hist = []; save(); paint(); refreshPage(); return; }
         if (d.act === 'test') { notify({ chars: 186, sec: 8.1, all: 9.4, cps: 23 }); return; }
         if (d.act === 'reset') { s.x = -1; s.y = -1; save(); placeBall(); return; }
@@ -675,6 +785,8 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             r.readAsDataURL(f);
             return;
         }
+        if (t.dataset.unlock) { const u = unlockEl(); if (u) { u.checked = t.checked; u.dispatchEvent(new Event('input', { bubbles: true })); u.dispatchEvent(new Event('change', { bubbles: true })); try { ctx().saveSettingsDebounced(); } catch (x) { } setTimeout(refreshPage, 150); } return; }
+        if (t.dataset.prm && t.type === 'number') { const el = document.querySelector(t.dataset.prm); if (el) { const v = Math.max(+t.min, Math.min(+t.max, +t.value || 0)); setStVal(el, v); t.value = el.value; const r = t.closest('.sb-prm').querySelector('input[type=range]'); if (r) r.value = Math.min(+el.value, +r.max); } return; }
         if (t.dataset.stream) {
             const ok = setStream(t.checked);
             try { toastr.success(t.checked ? '流式输出已打开' : '流式输出已关闭', '', { timeOut: 1500, positionClass: 'toast-top-center' }); } catch (x) { }
@@ -683,6 +795,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
         }
         if (t.type === 'checkbox' && t.dataset.k) {
             s[t.dataset.k] = t.checked; save(); paint();
+            if (t.dataset.k === 'wake') { if (!t.checked) wakeOff(); else if (run.active) wakeOn(); }
             if (t.dataset.k === 'nSys' && t.checked && 'Notification' in window && Notification.permission === 'default') { try { Notification.requestPermission(); } catch (x) { } }
         }
     }
@@ -691,6 +804,11 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
         if (t.classList.contains('sb-q')) {
             const q = t.value.trim().toLowerCase();
             sheet.querySelectorAll('.sb-pick[data-pick]').forEach(r => { r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none'; });
+            return;
+        }
+        if (t.type === 'range' && t.dataset.prm) {
+            const el = document.querySelector(t.dataset.prm); if (el) setStVal(el, t.value);
+            const n = t.closest('.sb-prm').querySelector('.sb-pn'); if (n) n.value = t.value;
             return;
         }
         if (t.type === 'range' && t.dataset.k) {

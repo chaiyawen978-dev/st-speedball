@@ -158,3 +158,17 @@
 
 /* 小胶囊贴着球朝屏幕里的那边，不会跑出屏幕 */
 #sb-ball.sb-sideR.sb-hasimg.sb-hasnum:not(.sb-pill) .sb-txt{left:auto;right:-2px}
+
+/* 首页快捷开关 */
+#sb-sheet .sb-quick .sb-cell em{margin-left:auto}
+#sb-sheet .sb-quick .sb-mini{margin-left:4px;width:auto!important;white-space:nowrap;padding:0 14px!important}
+/* 参数快调 */
+#sb-sheet .sb-prm{padding:12px 16px 8px;border-top:.5px solid var(--line)}
+#sb-sheet .sb-card>.sb-prm:first-child{border-top:none}
+#sb-sheet .sb-prm-h{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:15.5px;color:var(--tx)}
+#sb-sheet .sb-prm input[type=range]{width:100%;display:block}
+#sb-sheet .sb-pn{width:96px;height:32px;border:none!important;outline:none!important;border-radius:9px!important;background:var(--fill)!important;color:var(--tx)!important;font-size:15px!important;text-align:center;padding:0 6px!important;margin:0!important;box-shadow:none!important;font-variant-numeric:tabular-nums;-moz-appearance:textfield}
+#sb-sheet .sb-pn::-webkit-inner-spin-button,#sb-sheet .sb-pn::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+/* 连接测试 */
+#sb-sheet .sb-pingbtn{background:var(--tx);color:var(--bg);font-weight:600}
+#sb-sheet .sb-pmsg{display:block;font-size:12px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
