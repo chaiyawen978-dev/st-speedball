@@ -15,7 +15,7 @@
 #sb-ball .sb-unit{font-size:.48em;font-style:normal;opacity:.6;margin-top:.22em}
 /* 用了图片：速度不压在图上，变成球下面一枚小胶囊 */
 #sb-ball.sb-hasimg:not(.sb-pill){overflow:visible!important}
-#sb-ball.sb-hasimg.sb-hasnum:not(.sb-pill) .sb-txt{position:absolute;left:50%;bottom:-8px;transform:translateX(-50%);flex-direction:row;align-items:baseline;gap:2px;padding:3px 7px 3px;border-radius:999px;background:#ffffff;color:#1c1c1e;box-shadow:0 1px 4px rgba(0,0,0,.16),0 0 0 .5px rgba(0,0,0,.06);white-space:nowrap;z-index:2}
+#sb-ball.sb-hasimg.sb-hasnum:not(.sb-pill) .sb-txt{position:absolute;left:-2px;right:auto;bottom:-8px;transform:none;flex-direction:row;align-items:baseline;gap:2px;padding:3px 7px 3px;border-radius:999px;background:#ffffff;color:#1c1c1e;box-shadow:0 1px 4px rgba(0,0,0,.16),0 0 0 .5px rgba(0,0,0,.06);white-space:nowrap;z-index:2}
 #sb-ball.sb-dark.sb-hasimg.sb-hasnum:not(.sb-pill) .sb-txt{background:#1c1c1e;color:#f2f2f7;box-shadow:0 1px 4px rgba(0,0,0,.5),0 0 0 .5px rgba(255,255,255,.12)}
 #sb-ball.sb-hasimg:not(.sb-pill) .sb-num{font-size:11px;font-weight:600}
 #sb-ball.sb-hasimg:not(.sb-pill) .sb-unit{font-size:8.5px;margin:0;opacity:.55}
@@ -155,3 +155,6 @@
 
 #sb-sheet .sb-nv{min-width:74px;text-align:center;color:var(--tx)!important;font-weight:600}
 #sb-sheet .sb-cell .sb-mini{width:34px;padding:0!important;text-align:center}
+
+/* 小胶囊贴着球朝屏幕里的那边，不会跑出屏幕 */
+#sb-ball.sb-sideR.sb-hasimg.sb-hasnum:not(.sb-pill) .sb-txt{left:auto;right:-2px}

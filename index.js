@@ -12,7 +12,7 @@
         alpha: 0.96,                 // 不透明度
         look: 'auto',                // auto 跟随白天黑夜 / light / dark
         unit: 'cs',                  // cs 字/秒 · tok 约 token/秒
-        showIdle: 'last',            // 不生成时球上显示：last 上次速度 / icon 只显示图标
+        showIdle: 'sec',             // 不生成时球上显示：sec 上次用了几秒 / last 上次速度 / icon 只显示图标
         pill: true,                  // 生成时展开成长条（秒数 · 速度 · 字数）
         pic: '',                     // 球上的图片：'' / p0~p7 内置 / custom 上传的 / url 链接
         rtOn: false, rtWait: 60, rtMin: 20, rtEmpty: true, rtShort: true, rtErr: true, rtMax: 2, rtFb: '', // 卡住自动重试
@@ -34,6 +34,7 @@
         const s = all[MODULE];
         for (const k of Object.keys(DEF)) if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(DEF[k]));
         if ('nVib' in s) delete s.nVib; // 1.0.0 的「震动」开关不要了，改成 vib（默认不震）
+        if (!s._idleMig) { s._idleMig = 1; if (s.showIdle === 'last') s.showIdle = 'sec'; } // 平时改成默认显示秒数
         if (!s.pic && !s._picMig) { s._picMig = 1; if (myImg()) s.pic = 'custom'; } // 旧版上传过的图片接着用
         return s;
     };
@@ -243,6 +244,14 @@
     const presetSel = () => { const k = PRESET_SEL[curApi()]; return k ? document.querySelector(k) : null; };
     const curPresetName = () => { const s = presetSel(); return s && s.selectedOptions[0] ? s.selectedOptions[0].textContent.trim() : ''; };
     const profSel = () => document.getElementById('connection_profiles');
+    const STREAM_EL = { openai: 'stream_toggle', textgenerationwebui: 'streaming_textgenerationwebui', kobold: 'streaming_kobold', novel: 'streaming_novel' };
+    const streamEl = () => { const k = STREAM_EL[curApi()]; return k ? document.getElementById(k) : null; };
+    function setStream(on) {
+        const e = streamEl(); if (!e) return false;
+        if (e.checked !== on) { e.checked = on; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }
+        try { ctx().saveSettingsDebounced(); } catch (x) { }
+        return true;
+    }
     function opts(sel) { return sel ? [...sel.options].filter(o => !o.hidden && !o.disabled).map(o => ({ v: o.value, t: (o.textContent || o.value).trim() || '（空）', on: o.selected })) : []; }
     function choose(sel, v) {
         if (!sel || sel.value === v) return;
@@ -296,8 +305,12 @@
             ic.style.display = 'none'; txt.style.display = 'none';
         } else {
             pl.innerHTML = '';
-            let v = s.showIdle === 'last' && s.hist[0] ? fmt(s.hist[0].cps) : '';
-            ball.querySelector('.sb-num').textContent = v; ball.querySelector('.sb-unit').textContent = v ? unitTx() : '';
+            const h0 = s.hist[0];
+            let v = '', un = '';
+            if (h0 && s.showIdle === 'sec') { const t = h0.all || h0.sec; v = t >= 100 ? String(Math.round(t)) : t.toFixed(1); un = '秒'; }
+            else if (h0 && s.showIdle === 'last') { v = fmt(h0.cps); un = unitTx(); }
+            ball.querySelector('.sb-num').textContent = v; ball.querySelector('.sb-unit').textContent = un;
+            ball.classList.toggle('sb-sideR', ballSide() === 'R');
             ball.classList.toggle('sb-hasnum', !!v);
             ic.style.display = v || u ? 'none' : ''; txt.style.display = '';
             ball.style.fontSize = Math.round((+s.size || 52) * 0.3) + 'px';
@@ -374,6 +387,7 @@
         vib: SVG('<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M4 8v8M20 8v8"/>'),
         look: SVG('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
         stats: SVG('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+        stream: SVG('<path d="M3 8c3-3 6 3 9 0s6 3 9 0M3 16c3-3 6 3 9 0s6 3 9 0"/>'),
         today: SVG('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
         retry: SVG('<path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/>'),
         ctrl: SVG('<path d="M9 11V5.5a1.5 1.5 0 013 0V11M12 10V4.5a1.5 1.5 0 013 0V11M15 10.5V7a1.5 1.5 0 013 0v7a6 6 0 01-6 6h-1a6 6 0 01-4.6-2.2L4 14.5a1.5 1.5 0 012.3-1.9L9 15V11"/>'),
@@ -388,6 +402,7 @@
         { id: 'today', name: '今日统计', note: () => { const d = (S().days || {})[dayKey(Date.now())]; return d ? `今天 ${d.n} 次 · ${d.chars} 字` : '今天还没生成'; } },
         { id: 'retry', name: '卡住自动重试', note: () => S().rtOn ? `已开 · 等 ${S().rtWait} 秒` : '已关闭' },
         { id: 'ctrl', name: '生成控制', note: () => { const s = S(), n = k => (ACTS.find(a => a[0] === k) || ['', '—'])[1]; return `长按${n(s.gLong)}`; } },
+        { id: 'stream', name: '流式输出', note: () => { const e = streamEl(); return e ? (e.checked ? '已开' : '已关') : '这个 API 没有'; } },
         { id: 'preset', name: '预设', note: () => '点一下直接换' },
         { id: 'prof', name: '连接配置', note: () => '点一下直接换' },
         { id: 'speed', name: '出字记录', note: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)}` : '还没有记录'; } },
@@ -431,6 +446,15 @@
                 return `<div class="sb-card sb-live" id="sb-live">${liveCard()}</div>
 <div class="sb-h3">以往的${mode === 'sec' ? '用时' : '速度'}（最近 ${Math.min(20, s.hist.length)} 次）</div>${seg('chart', [['cps', '速度'], ['sec', '用时']], mode)}<div style="height:10px"></div>${chart}
 <button type="button" class="sb-btn" data-go="speed">看全部记录</button>`;
+            },
+        },
+        stream: {
+            title: () => '流式输出', sub: () => apiName(curApi()) + ' · 一边生成一边显示',
+            body: () => {
+                const e = streamEl();
+                if (!e) return '<div class="sb-card"><div class="sb-cell sb-empty">现在这个 API 没有流式开关</div></div>';
+                return `<div class="sb-card"><label class="sb-cell sb-sw"><span>流式输出</span><input type="checkbox" data-stream="1" ${e.checked ? 'checked' : ''}><i></i></label></div>
+<div class="sb-foot">开着：字一个个出来，球上实时显示速度。<br>关掉：等全部写完一次性出来；中转开流式容易断的时候关掉试试。<br>这里和酒馆里「流式传输」那个开关是同一个，改了会自动保存。</div>`;
             },
         },
         today: {
@@ -508,7 +532,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
 <div class="sb-h3">不透明</div><div class="sb-card"><div class="sb-cell"><input type="range" min="0.3" max="1" step="0.02" data-k="alpha" value="${s.alpha}"><em class="sb-rv">${Math.round(s.alpha * 100)}%</em></div></div>
 <div class="sb-h3">颜色</div>${seg('look', [['auto', '跟随'], ['light', '白'], ['dark', '黑']], s.look)}
 <div class="sb-h3">速度单位</div>${seg('unit', [['cs', '字/秒'], ['tok', '约 token/秒']], s.unit)}
-<div class="sb-h3">平时球上显示</div>${seg('showIdle', [['last', '上次速度'], ['icon', '只要图标']], s.showIdle)}
+<div class="sb-h3">平时球上显示</div>${seg('showIdle', [['sec', '上次秒数'], ['last', '上次速度'], ['icon', '只要图标']], s.showIdle)}
 <div class="sb-h3">生成时</div><div class="sb-card">${sw('pill', '展开成长条，显示秒数、速度、字数', s.pill !== false)}</div>
 <button type="button" class="sb-btn" data-act="reset">悬浮球回到右边中间</button><button type="button" class="sb-btn sb-red" data-act="hide">隐藏悬浮球</button>`;
             },
@@ -649,6 +673,12 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             const r = new FileReader();
             r.onload = () => { try { localStorage.setItem(SNDK, r.result); } catch (x) { try { toastr.error('存不下，换一个更短的音频'); } catch (y) { } return; } s.snd = 'custom'; save(); refreshPage(); playSound('custom'); };
             r.readAsDataURL(f);
+            return;
+        }
+        if (t.dataset.stream) {
+            const ok = setStream(t.checked);
+            try { toastr.success(t.checked ? '流式输出已打开' : '流式输出已关闭', '', { timeOut: 1500, positionClass: 'toast-top-center' }); } catch (x) { }
+            if (!ok) t.checked = !t.checked;
             return;
         }
         if (t.type === 'checkbox' && t.dataset.k) {
