@@ -247,6 +247,7 @@
             ball.style.fontSize = Math.round((+s.size || 52) * 0.3) + 'px';
         }
         if (pill !== wasPill || pill) placeBall();
+        if (sheet && stack[stack.length - 1] === 'stats') { const L = document.getElementById('sb-live'); if (L) L.innerHTML = liveCard(); }
     }
     let lastDrag = 0;
     function mkBall() {
@@ -298,6 +299,7 @@
         sound: SVG('<path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/>'),
         vib: SVG('<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M4 8v8M20 8v8"/>'),
         look: SVG('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
+        stats: SVG('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
         back: SVG('<path d="M15 5l-7 7 7 7"/>'),
         close: SVG('<path d="M6 6l12 12M18 6L6 18"/>'),
         chev: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>',
@@ -305,6 +307,7 @@
     const apiName = a => ({ openai: '聊天补全', textgenerationwebui: '文本补全', kobold: 'KoboldAI', koboldhorde: 'AI Horde', novel: 'NovelAI' })[a] || a;
     // 首页的功能格子。以后加新功能就在这里加一格、在 PAGES 里加一页
     const MODULES = [
+        { id: 'stats', name: '速度看板', note: () => run.active ? '正在生成…' : (S().hist[0] ? `上次 ${fmt(S().hist[0].cps)} ${unitTx()}` : '还没有记录') },
         { id: 'preset', name: '预设', note: () => '点一下直接换' },
         { id: 'prof', name: '连接配置', note: () => '点一下直接换' },
         { id: 'speed', name: '出字记录', note: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)}` : '还没有记录'; } },
@@ -327,6 +330,28 @@
         prof: {
             title: () => '连接配置', sub: () => '点一下直接换上',
             body: () => profSel() ? listBody(opts(profSel()), 'prof') : '<div class="sb-card"><div class="sb-cell sb-empty">这个酒馆没有连接配置</div></div>',
+        },
+        stats: {
+            title: () => '速度看板', sub: () => '现在的速度和以往的速度',
+            body: () => {
+                const s = S(), H = s.hist.slice(0, 20).reverse(), mode = s.chart || 'cps';
+                let chart = '<div class="sb-card"><div class="sb-cell sb-empty">生成几次就能看到以往的速度</div></div>';
+                if (H.length) {
+                    const val = x => mode === 'sec' ? (x.all || x.sec) : x.cps;
+                    const vals = H.map(val), mx = Math.max(...vals) || 1, avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+                    const W = 320, Ht = 150, n = Math.max(H.length, 8), bw = W / n, gap = Math.min(6, bw * 0.3);
+                    const bars = H.map((x, i) => { const v = val(x), h = Math.max(3, v / mx * (Ht - 24)); return `<rect x="${(i * bw + gap / 2).toFixed(1)}" y="${(Ht - h).toFixed(1)}" width="${(bw - gap).toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(4, (bw - gap) / 2).toFixed(1)}" class="${i === H.length - 1 ? 'sb-bar-on' : 'sb-bar'}"/>`; }).join('');
+                    const ay = Ht - avg / mx * (Ht - 24);
+                    const showV = v => mode === 'sec' ? secTx(v) : fmt(v) + ' ' + unitTx();
+                    const fast = mode === 'sec' ? Math.min(...vals) : Math.max(...vals), slow = mode === 'sec' ? Math.max(...vals) : Math.min(...vals);
+                    chart = `<div class="sb-card sb-chart"><svg viewBox="0 0 ${W} ${Ht + 2}" preserveAspectRatio="none">${bars}<line x1="0" x2="${W}" y1="${ay.toFixed(1)}" y2="${ay.toFixed(1)}" class="sb-avg"/></svg>
+<div class="sb-cap"><span>最早</span><span>虚线 = 平均</span><span>最近</span></div>
+<div class="sb-stats"><div><b>${showV(avg)}</b><small>平均</small></div><div><b>${showV(fast)}</b><small>最快</small></div><div><b>${showV(slow)}</b><small>最慢</small></div><div><b>${H.length}</b><small>次</small></div></div></div>`;
+                }
+                return `<div class="sb-card sb-live" id="sb-live">${liveCard()}</div>
+<div class="sb-h3">以往的${mode === 'sec' ? '用时' : '速度'}（最近 ${Math.min(20, s.hist.length)} 次）</div>${seg('chart', [['cps', '速度'], ['sec', '用时']], mode)}<div style="height:10px"></div>${chart}
+<button type="button" class="sb-btn" data-go="speed">看全部记录</button>`;
+            },
         },
         speed: {
             title: () => '出字记录', sub: () => { const s = S(); return s.hist.length ? `最近 ${s.hist.length} 次` : '还没有记录'; },
@@ -376,6 +401,16 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             },
         },
     };
+    function liveCard() {
+        if (run.active) {
+            const sec = elapsed();
+            if (!run.first) return `<small><i class="sb-dotlive"></i>正在等第一个字</small><b>${secTx(sec)}</b><div class="sb-stats"><div><b>—</b><small>${unitTx()}</small></div><div><b>0</b><small>字</small></div><div><b>${secTx(sec)}</b><small>已等待</small></div><div><b>—</b><small>出字用时</small></div></div>`;
+            return `<small><i class="sb-dotlive"></i>正在生成</small><b>${secTx(sec)}</b><div class="sb-stats"><div><b>${fmt(speedNow())}</b><small>${unitTx()}</small></div><div><b>${run.len}</b><small>字</small></div><div><b>${secTx((run.first - run.start) / 1000)}</b><small>等第一个字</small></div><div><b>${secTx(Math.max(0, (Date.now() - run.first) / 1000))}</b><small>出字用时</small></div></div>`;
+        }
+        const h = S().hist[0];
+        if (!h) return '<small>现在没在生成</small><b>—</b><div class="sb-foot" style="margin:0">发一条消息，这里会实时显示秒数和速度</div>';
+        return `<small>现在没在生成 · 上一次 ${new Date(h.t).toTimeString().slice(0, 5)}</small><b>${secTx(h.all || h.sec)}</b><div class="sb-stats"><div><b>${fmt(h.cps)}</b><small>${unitTx()}</small></div><div><b>${h.chars}</b><small>字</small></div><div><b>${secTx(h.ttf || 0)}</b><small>等第一个字</small></div><div><b>${secTx(h.sec)}</b><small>出字用时</small></div></div>`;
+    }
     function listBody(arr, kind) {
         if (!arr.length) return '<div class="sb-card"><div class="sb-cell sb-empty">没有可选的</div></div>';
         return `<div class="sb-search">${SVG('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>')}<input type="text" class="sb-q" placeholder="搜索名字" autocomplete="off"></div>
@@ -453,6 +488,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             s[d.seg] = d.v; save();
             t.parentNode.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === t));
             if (d.seg === 'look') sheet.classList.toggle('sb-dark', isDark());
+            if (d.seg === 'chart') refreshPage();
             paint(); return;
         }
         if (d.vib) { s.vib = d.vib; save(); vibrate(d.vib); t.parentNode.querySelectorAll('[data-vib]').forEach(b => b.classList.toggle('on', b === t)); return; }
