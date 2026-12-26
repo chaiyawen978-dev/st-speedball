@@ -152,3 +152,6 @@
 #sb-sheet .sb-avg{stroke:var(--sub);stroke-width:1;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
 #sb-sheet .sb-cap{display:flex;justify-content:space-between;font-size:11px;color:var(--sub);margin:6px 2px 12px}
 #sb-sheet .sb-chart .sb-stats b{font-size:14px}
+
+#sb-sheet .sb-nv{min-width:74px;text-align:center;color:var(--tx)!important;font-weight:600}
+#sb-sheet .sb-cell .sb-mini{width:34px;padding:0!important;text-align:center}

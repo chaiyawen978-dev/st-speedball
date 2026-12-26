@@ -1,5 +1,5 @@
 // 悬浮出字 · SillyTavern 前端扩展
-// 屏幕上一颗简约悬浮球：生成时拉长成一条，显示用了几秒、每秒出多少字、出了多少字；点一下打开整页面板，每个功能一页；
+// 屏幕上一颗简约悬浮球（1.5.0：卡住自动重试、今日统计、生成控制手势）：生成时拉长成一条，显示用了几秒、每秒出多少字、出了多少字；点一下打开整页面板，每个功能一页；
 // 球可以换成自己的图片；生成完提醒（震动 / 叮一声 / 提示条 / 球闪一下，每个单独开关）。
 (() => {
     const MODULE = 'speedBall';
@@ -15,6 +15,9 @@
         showIdle: 'last',            // 不生成时球上显示：last 上次速度 / icon 只显示图标
         pill: true,                  // 生成时展开成长条（秒数 · 速度 · 字数）
         pic: '',                     // 球上的图片：'' / p0~p7 内置 / custom 上传的 / url 链接
+        rtOn: false, rtWait: 60, rtMin: 20, rtEmpty: true, rtShort: true, rtErr: true, rtMax: 2, rtFb: '', // 卡住自动重试
+        days: {},                    // 每天的统计 {日期: {n, chars, sec, h:[24 小时的字数]}}
+        gTap: 'open', gDbl: 'regen', gLong: 'stop', // 球上手势
         picUrl: '',
         vib: 'off',                  // 震动：off 不震 / tap 轻一下 / two 两下 / long 长一下 / beat 心跳
         snd: 'drop',                 // 提示音：见 SOUNDS；custom = 自己上传的
@@ -96,8 +99,10 @@
         if (type === 'quiet' || (opts && opts.quiet_prompt)) { run.quiet = true; return; }
         let base = 0;
         if (type === 'continue') { try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user) base = visibleLen(m.mes); } catch (e) { } }
+        if (!rt.mine) rt.n = 0; rt.mine = false; // 自己点的生成：重试次数清零
+        try { const c = ctx().chat || [], m = c[c.length - 1]; run.cLen = c.length; run.cMes = m ? m.mes : ''; } catch (e) { run.cLen = 0; run.cMes = ''; }
         Object.assign(run, { active: true, quiet: false, start: Date.now(), first: 0, last: 0, len: 0, base, stopped: false, live: 0, doneAt: 0 });
-        clearInterval(tick); tick = setInterval(paint, 100); // 没出字也每 0.1 秒走一次秒数
+        clearInterval(tick); tick = setInterval(() => { paint(); waitCheck(); }, 100); // 没出字也每 0.1 秒走一次秒数
         paint();
     }
     function onToken(text) {
@@ -115,17 +120,68 @@
         const now = Date.now();
         // 没开流式：整段一起到，用最后一楼的字数
         if (!run.first) {
-            try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user) { run.len = Math.max(0, visibleLen(m.mes) - run.base); if (run.len) { run.first = now; run.last = now; } } } catch (e) { }
+            try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user && (c.length > run.cLen || m.mes !== run.cMes)) { run.len = Math.max(0, visibleLen(m.mes) - run.base); if (run.len) { run.first = now; run.last = now; } } } catch (e) { }
         }
         const sec = run.first ? outSec(run.first, run.last, run.start) : 0;
         const rec = { t: now, chars: run.len, sec: Math.round(sec * 10) / 10, cps: sec ? run.len / sec : 0, ttf: run.first ? Math.round((run.first - run.start) / 100) / 10 : 0, all: Math.round((now - run.start) / 100) / 10, stopped: run.stopped };
         run.last = now;
-        if (rec.chars > 0) { const s = S(); s.hist.unshift(rec); s.hist = s.hist.slice(0, 30); save(); }
+        if (rec.chars > 0) { const s = S(); s.hist.unshift(rec); s.hist = s.hist.slice(0, 30); addDay(rec); save(); }
+        if (retryCheck(rec)) { if (sheet) refreshPage(); return; }
+        rt.n = 0;
         run.doneAt = now; paint();
         setTimeout(paint, 4100); // 完成的那条显示 4 秒再缩回小球
         if (rec.chars > 0 && (!run.stopped || S().nStopped)) notify(rec);
         if (sheet) refreshPage();
     }
+
+    /* ================= 今日统计 ================= */
+    const dayKey = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+    function addDay(rec) {
+        const s = S(); if (!s.days || typeof s.days !== 'object') s.days = {};
+        const k = dayKey(rec.t), d = s.days[k] || (s.days[k] = { n: 0, chars: 0, sec: 0, h: Array(24).fill(0) });
+        d.n++; d.chars += rec.chars; d.sec += rec.all || rec.sec; d.h[new Date(rec.t).getHours()] += rec.chars;
+        Object.keys(s.days).sort().slice(0, -30).forEach(x => delete s.days[x]); // 只留 30 天
+    }
+
+    /* ================= 卡住自动重试 ================= */
+    const rt = { n: 0, mine: false, busy: false, fbUsed: false };
+    const gen = (type) => { try { const c = ctx(); if (c.generate) return c.generate(type); } catch (e) { } };
+    const stopGen = () => { try { const c = ctx(); if (c.stopGeneration) return c.stopGeneration(); } catch (e) { } try { document.getElementById('mes_stop').click(); } catch (e) { } };
+    function waitCheck() {
+        const s = S();
+        if (!s.rtOn || !run.active || run.first || rt.busy) return;
+        if (elapsed() >= (+s.rtWait || 60)) { rt.busy = true; run.why = `等了 ${Math.round(elapsed())} 秒还没出字`; run.stopped = true; stopGen(); }
+    }
+    // 生成结束后判断要不要重试；要的话返回 true
+    function retryCheck(rec) {
+        const s = S();
+        if (!s.rtOn) { rt.busy = false; return false; }
+        let why = rt.busy ? run.why : '';
+        if (!why && run.stopped) return false; // 自己点的停止不重试
+        if (!why && rec.chars === 0 && (s.rtEmpty || s.rtErr)) why = '空回 / 报错';
+        if (!why && s.rtShort && rec.chars > 0 && rec.chars < (+s.rtMin || 20)) why = `只出了 ${rec.chars} 字`;
+        rt.busy = false;
+        if (!why) { rt.fbUsed = false; return false; }
+        if (rt.n >= (+s.rtMax || 2)) {
+            if (s.rtFb && !rt.fbUsed && profSel()) {
+                rt.fbUsed = true; rt.n = 0;
+                choose(profSel(), s.rtFb);
+                tip(`${why}，重试 ${s.rtMax} 次都不行，换到备用连接配置再试`);
+                setTimeout(() => again(), 1500); return true;
+            }
+            tip(`${why}，已经重试 ${s.rtMax} 次，停下了`, 'error'); rt.n = 0; rt.fbUsed = false; return false;
+        }
+        rt.n++;
+        tip(`${why}，自动重试第 ${rt.n} 次`);
+        setTimeout(() => again(), 900);
+        return true;
+    }
+    function again() {
+        const c = ctx().chat || [], m = c[c.length - 1];
+        rt.mine = true;
+        gen(m && !m.is_user && !m.is_system ? 'regenerate' : 'normal');
+    }
+    const tip = (t, k) => { try { toastr[k || 'warning'](t, '自动重试', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } };
 
     /* ================= 提醒 ================= */
     /* 提示音：全部用代码合成，不用下载声音文件；也可以上传自己的（比如自己录的微信提示音） */
@@ -285,8 +341,26 @@
         };
         ball.addEventListener('pointerup', up);
         ball.addEventListener('pointercancel', up);
-        ball.addEventListener('click', e => { e.stopPropagation(); if (Date.now() - lastDrag < 300) return; if (sheet) closeSheet(); else openSheet('home'); });
+        // 手势：单击 / 双击 / 长按，各自做什么在「生成控制」里设
+        let lpT = 0, lpDone = false, tapT = 0;
+        ball.addEventListener('pointerdown', () => { lpDone = false; clearTimeout(lpT); lpT = setTimeout(() => { if (!ball.classList.contains('sb-drag')) { lpDone = true; doAct(S().gLong); try { navigator.vibrate && S().vib !== 'off' && navigator.vibrate(20); } catch (x) { } } }, 550); });
+        ['pointerup', 'pointercancel', 'pointermove'].forEach(t => ball.addEventListener(t, e => { if (t !== 'pointermove' || ball.classList.contains('sb-drag')) clearTimeout(lpT); }));
+        ball.addEventListener('click', e => {
+            e.stopPropagation();
+            if (Date.now() - lastDrag < 300 || lpDone) { lpDone = false; return; }
+            const s = S();
+            if (!s.gDbl || s.gDbl === 'none') { doAct(s.gTap); return; }
+            if (tapT) { clearTimeout(tapT); tapT = 0; doAct(s.gDbl); return; }
+            tapT = setTimeout(() => { tapT = 0; doAct(s.gTap); }, 260);
+        });
         placeBall(); paint();
+    }
+    const ACTS = [['open', '打开面板'], ['stop', '停止生成'], ['regen', '重新生成'], ['cont', '继续生成'], ['none', '不做什么']];
+    function doAct(a) {
+        if (a === 'open') { if (sheet) closeSheet(); else openSheet('home'); }
+        else if (a === 'stop') { if (run.active) { stopGen(); try { toastr.info('已停止生成', '', { timeOut: 1200, positionClass: 'toast-top-center' }); } catch (x) { } } }
+        else if (a === 'regen') { if (run.active) return; const c = ctx().chat || [], m = c[c.length - 1]; gen(m && !m.is_user ? 'regenerate' : 'normal'); }
+        else if (a === 'cont') { if (run.active) return; gen('continue'); }
     }
     function rmBall() { closeSheet(); if (ball) { ball.remove(); ball = null; } }
 
@@ -300,6 +374,9 @@
         vib: SVG('<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M4 8v8M20 8v8"/>'),
         look: SVG('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
         stats: SVG('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+        today: SVG('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
+        retry: SVG('<path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/>'),
+        ctrl: SVG('<path d="M9 11V5.5a1.5 1.5 0 013 0V11M12 10V4.5a1.5 1.5 0 013 0V11M15 10.5V7a1.5 1.5 0 013 0v7a6 6 0 01-6 6h-1a6 6 0 01-4.6-2.2L4 14.5a1.5 1.5 0 012.3-1.9L9 15V11"/>'),
         back: SVG('<path d="M15 5l-7 7 7 7"/>'),
         close: SVG('<path d="M6 6l12 12M18 6L6 18"/>'),
         chev: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>',
@@ -308,6 +385,9 @@
     // 首页的功能格子。以后加新功能就在这里加一格、在 PAGES 里加一页
     const MODULES = [
         { id: 'stats', name: '速度看板', note: () => run.active ? '正在生成…' : (S().hist[0] ? `上次 ${fmt(S().hist[0].cps)} ${unitTx()}` : '还没有记录') },
+        { id: 'today', name: '今日统计', note: () => { const d = (S().days || {})[dayKey(Date.now())]; return d ? `今天 ${d.n} 次 · ${d.chars} 字` : '今天还没生成'; } },
+        { id: 'retry', name: '卡住自动重试', note: () => S().rtOn ? `已开 · 等 ${S().rtWait} 秒` : '已关闭' },
+        { id: 'ctrl', name: '生成控制', note: () => { const s = S(), n = k => (ACTS.find(a => a[0] === k) || ['', '—'])[1]; return `长按${n(s.gLong)}`; } },
         { id: 'preset', name: '预设', note: () => '点一下直接换' },
         { id: 'prof', name: '连接配置', note: () => '点一下直接换' },
         { id: 'speed', name: '出字记录', note: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)}` : '还没有记录'; } },
@@ -351,6 +431,39 @@
                 return `<div class="sb-card sb-live" id="sb-live">${liveCard()}</div>
 <div class="sb-h3">以往的${mode === 'sec' ? '用时' : '速度'}（最近 ${Math.min(20, s.hist.length)} 次）</div>${seg('chart', [['cps', '速度'], ['sec', '用时']], mode)}<div style="height:10px"></div>${chart}
 <button type="button" class="sb-btn" data-go="speed">看全部记录</button>`;
+            },
+        },
+        today: {
+            title: () => '今日统计', sub: () => { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日`; },
+            body: () => {
+                const s = S(), D = s.days || {}, k = dayKey(Date.now()), d = D[k];
+                const bars = (vals, labels, hi) => { const mx = Math.max(...vals, 1), W = 320, H = 120, bw = W / vals.length, g = Math.min(4, bw * 0.3); return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${vals.map((v, i) => { const h = v ? Math.max(3, v / mx * (H - 6)) : 2; return `<rect x="${(i * bw + g / 2).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${(bw - g).toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(3, (bw - g) / 2).toFixed(1)}" class="${i === hi ? 'sb-bar-on' : 'sb-bar'}"/>`; }).join('')}</svg><div class="sb-cap">${labels.map(l => `<span>${l}</span>`).join('')}</div>`; };
+                const top = d ? `<div class="sb-card sb-live"><small>今天</small><b>${d.chars} 字</b><div class="sb-stats" style="grid-template-columns:repeat(3,1fr)"><div><b>${d.n}</b><small>次</small></div><div><b>${secTx(d.sec)}</b><small>一共用时</small></div><div><b>${fmt(d.sec ? d.chars / d.sec : 0)}</b><small>平均 ${unitTx()}</small></div></div></div>` : '<div class="sb-card"><div class="sb-cell sb-empty">今天还没生成，发一条就开始记</div></div>';
+                const h = d ? d.h : Array(24).fill(0);
+                const days7 = [...Array(7)].map((_, i) => { const t = Date.now() - (6 - i) * 864e5; return { k: dayKey(t), l: i === 6 ? '今天' : `${new Date(t).getMonth() + 1}/${new Date(t).getDate()}` }; });
+                const v7 = days7.map(x => (D[x.k] || {}).chars || 0), n7 = days7.map(x => (D[x.k] || {}).n || 0);
+                return `${top}<div class="sb-h3">今天每小时出的字</div><div class="sb-card sb-chart">${bars(h, ['0点', '6点', '12点', '18点', '23点'], new Date().getHours())}</div>
+<div class="sb-h3">最近 7 天</div><div class="sb-card sb-chart">${bars(v7, days7.map(x => x.l), 6)}<div class="sb-stats" style="grid-template-columns:repeat(3,1fr)"><div><b>${v7.reduce((a, b) => a + b, 0)}</b><small>字</small></div><div><b>${n7.reduce((a, b) => a + b, 0)}</b><small>次</small></div><div><b>${Math.round(v7.reduce((a, b) => a + b, 0) / 7)}</b><small>平均每天字数</small></div></div></div>
+<div class="sb-foot">从装上 1.5.0 起开始记，最多留 30 天。</div>`;
+            },
+        },
+        retry: {
+            title: () => '卡住自动重试', sub: () => '卡住、空回、太短、报错时自动重发',
+            body: () => {
+                const s = S(), profs = opts(profSel()).filter(o => o.v);
+                const num = (k, min, max, step, unit) => `<div class="sb-cell"><span>${unit[0]}</span><button type="button" class="sb-mini" data-num="${k}" data-d="-${step}" data-min="${min}" data-max="${max}">－</button><em class="sb-nv" data-nv="${k}">${s[k]}${unit[1]}</em><button type="button" class="sb-mini" data-num="${k}" data-d="${step}" data-min="${min}" data-max="${max}">＋</button></div>`;
+                return `<div class="sb-card">${sw('rtOn', '开启自动重试', s.rtOn)}</div>
+<div class="sb-h3">什么时候重试</div><div class="sb-card">${num('rtWait', 10, 300, 10, ['等第一个字超过', ' 秒'])}${sw('rtEmpty', '空回', s.rtEmpty)}${sw('rtErr', 'API 报错', s.rtErr)}${sw('rtShort', '字数太少', s.rtShort)}${num('rtMin', 5, 500, 5, ['少于', ' 字算太少'])}</div>
+<div class="sb-h3">重试几次</div><div class="sb-card">${num('rtMax', 1, 10, 1, ['最多重试', ' 次'])}</div>
+<div class="sb-h3">都失败后换到备用连接配置</div><div class="sb-card">${[{ v: '', t: '不换' }, ...profs].map(o => `<button type="button" class="sb-cell sb-pick${(s.rtFb || '') === o.v ? ' on' : ''}" data-fb="${esc(o.v)}"><span>${esc(o.t)}</span><em>✓</em></button>`).join('')}</div>
+<div class="sb-foot">手动点停止不会触发重试。重试时顶部会提示是第几次。</div>`;
+            },
+        },
+        ctrl: {
+            title: () => '生成控制', sub: () => '在悬浮球上用手势控制生成',
+            body: () => {
+                const s = S(), row = (k, t) => `<div class="sb-h3">${t}</div><div class="sb-card">${ACTS.map(([v, n]) => `<button type="button" class="sb-cell sb-pick${s[k] === v ? ' on' : ''}" data-gest="${k}" data-v="${v}"><span>${n}</span><em>✓</em></button>`).join('')}</div>`;
+                return row('gTap', '单击球') + row('gDbl', '双击球') + row('gLong', '长按球') + '<div class="sb-foot">双击设成「不做什么」时，单击会更快响应。面板也可以从魔法棒里的「悬浮出字」打开。</div>';
             },
         },
         speed: {
@@ -491,6 +604,9 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             if (d.seg === 'chart') refreshPage();
             paint(); return;
         }
+        if (d.gest) { s[d.gest] = d.v; save(); t.parentNode.querySelectorAll('[data-gest]').forEach(b => b.classList.toggle('on', b === t)); return; }
+        if (d.fb !== undefined) { s.rtFb = d.fb; save(); t.parentNode.querySelectorAll('[data-fb]').forEach(b => b.classList.toggle('on', b === t)); return; }
+        if (d.num) { const v = Math.max(+d.min, Math.min(+d.max, (+s[d.num] || 0) + +d.d)); s[d.num] = v; save(); const e = sheet.querySelector(`[data-nv="${d.num}"]`); if (e) e.textContent = e.textContent.replace(/^\d+/, v); return; }
         if (d.vib) { s.vib = d.vib; save(); vibrate(d.vib); t.parentNode.querySelectorAll('[data-vib]').forEach(b => b.classList.toggle('on', b === t)); return; }
         if (d.snd) {
             if (d.snd === 'custom' && !hasSnd()) { sheet.querySelector('.sb-sndfile').click(); return; }
