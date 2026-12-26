@@ -1,5 +1,5 @@
 // 悬浮出字 · SillyTavern 前端扩展
-// 屏幕上一颗简约悬浮球：生成时实时显示「每秒出多少字」；点一下打开小面板，切换连接配置 / 预设、看上一次的速度；
+// 屏幕上一颗简约悬浮球：生成时拉长成一条，显示用了几秒、每秒出多少字、出了多少字；点一下打开整页面板，每个功能一页；
 // 球可以换成自己的图片；生成完提醒（震动 / 叮一声 / 提示条 / 球闪一下，每个单独开关）。
 (() => {
     const MODULE = 'speedBall';
@@ -13,6 +13,7 @@
         look: 'auto',                // auto 跟随白天黑夜 / light / dark
         unit: 'cs',                  // cs 字/秒 · tok 约 token/秒
         showIdle: 'last',            // 不生成时球上显示：last 上次速度 / icon 只显示图标
+        pill: true,                  // 生成时展开成长条（秒数 · 速度 · 字数）
         vib: 'off',                  // 震动：off 不震 / tap 轻一下 / two 两下 / long 长一下 / beat 心跳
         snd: 'drop',                 // 提示音：见 SOUNDS；custom = 自己上传的
         vol: 0.7,                    // 音量
@@ -46,51 +47,62 @@
     const vw = () => document.documentElement.clientWidth || window.innerWidth;
     const vh = () => window.innerHeight || document.documentElement.clientHeight;
 
+
     /* ================= 计速 ================= */
-    const run = { active: false, quiet: false, start: 0, first: 0, last: 0, len: 0, stopped: false, live: 0 };
+    // start 点发送的时间；first 第一个字到的时间；last 最后一个字到的时间；len 这次新出的字数；base 继续生成时原来已有的字数
+    const run = { active: false, quiet: false, start: 0, first: 0, last: 0, len: 0, base: 0, stopped: false, live: 0, doneAt: 0 };
     const visibleLen = t => String(t || '').replace(/\s+/g, '').length;
-    const speedNow = () => {
-        if (!run.first) return 0;
-        const sec = Math.max(0.25, (run.last - run.first) / 1000);
-        return run.len / sec;
-    };
+    // 出字用的秒数：正常按「第一个字 → 最后一个字」算；
+    // 如果字是一大块一起到的（中转站不流式、或者一次性吐出来），就按「点发送 → 最后一个字」算，不会出现几万字/秒
+    function outSec(first, last, start) {
+        const a = (last - first) / 1000, b = (last - start) / 1000;
+        if (a < 1 || a < b * 0.25) return Math.max(0.5, b);
+        return a;
+    }
+    const speedNow = () => run.first ? run.len / outSec(run.first, run.last, run.start) : 0;
+    const elapsed = () => ((run.active ? Date.now() : (run.last || run.start)) - run.start) / 1000;
     const fmt = (cps) => {
-        const s = S();
-        const v = s.unit === 'tok' ? cps / 1.6 : cps; // 中文约 1.6 字 ≈ 1 token（粗略）
+        const v = S().unit === 'tok' ? cps / 1.6 : cps; // 中文约 1.6 字 ≈ 1 token（粗略）
         return v >= 100 ? Math.round(v) + '' : v >= 10 ? v.toFixed(0) : v.toFixed(1);
     };
     const unitTx = () => S().unit === 'tok' ? 'tok/s' : '字/s';
+    const secTx = s => s >= 60 ? `${Math.floor(s / 60)}分${String(Math.floor(s % 60)).padStart(2, '0')}秒` : `${s.toFixed(1)}秒`;
 
+    let tick = 0;
     function onStart(type, opts, dryRun) {
         if (dryRun) return;
         if (type === 'quiet' || (opts && opts.quiet_prompt)) { run.quiet = true; return; }
-        Object.assign(run, { active: true, quiet: false, start: Date.now(), first: 0, last: 0, len: 0, stopped: false, live: 0 });
+        let base = 0;
+        if (type === 'continue') { try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user) base = visibleLen(m.mes); } catch (e) { } }
+        Object.assign(run, { active: true, quiet: false, start: Date.now(), first: 0, last: 0, len: 0, base, stopped: false, live: 0, doneAt: 0 });
+        clearInterval(tick); tick = setInterval(paint, 100); // 没出字也每 0.1 秒走一次秒数
         paint();
     }
     function onToken(text) {
         if (!run.active) return;
         const n = Date.now();
-        const L = visibleLen(text);
+        const L = Math.max(0, visibleLen(text) - run.base);
         if (!run.first && L > 0) run.first = n;
-        run.last = n; run.len = run.first ? L : 0;
-        if (n - run.live > 250) { run.live = n; paint(); }
+        if (L > 0) { run.last = n; run.len = L; }
     }
     function onStopped() { if (run.active) run.stopped = true; }
     function onEnded() {
         if (run.quiet) { run.quiet = false; return; }
         if (!run.active) return;
-        run.active = false;
+        run.active = false; clearInterval(tick);
         const now = Date.now();
-        // 没开流式：最后一楼整段一起到，用全程时间算
+        // 没开流式：整段一起到，用最后一楼的字数
         if (!run.first) {
-            try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user) { run.len = visibleLen(m.mes); run.first = run.start; run.last = now; } } catch (e) { }
+            try { const c = ctx().chat || []; const m = c[c.length - 1]; if (m && !m.is_user) { run.len = Math.max(0, visibleLen(m.mes) - run.base); if (run.len) { run.first = now; run.last = now; } } } catch (e) { }
         }
-        const sec = run.first ? Math.max(0.25, (run.last - run.first) / 1000) : 0;
-        const rec = { t: now, chars: run.len, sec: Math.round(sec * 10) / 10, cps: sec ? run.len / sec : 0, ttf: run.first ? Math.round((run.first - run.start) / 100) / 10 : 0, all: Math.round((now - run.start) / 100) / 10, api: curApi(), preset: curPresetName(), stopped: run.stopped };
-        if (rec.chars > 0) { const s = S(); s.hist.unshift(rec); s.hist = s.hist.slice(0, 20); save(); }
-        paint();
+        const sec = run.first ? outSec(run.first, run.last, run.start) : 0;
+        const rec = { t: now, chars: run.len, sec: Math.round(sec * 10) / 10, cps: sec ? run.len / sec : 0, ttf: run.first ? Math.round((run.first - run.start) / 100) / 10 : 0, all: Math.round((now - run.start) / 100) / 10, stopped: run.stopped };
+        run.last = now;
+        if (rec.chars > 0) { const s = S(); s.hist.unshift(rec); s.hist = s.hist.slice(0, 30); save(); }
+        run.doneAt = now; paint();
+        setTimeout(paint, 4100); // 完成的那条显示 4 秒再缩回小球
         if (rec.chars > 0 && (!run.stopped || S().nStopped)) notify(rec);
-        if (panel) renderPanel();
+        if (sheet) refreshPage();
     }
 
     /* ================= 提醒 ================= */
@@ -138,10 +150,10 @@
     function notify(rec) {
         const s = S();
         if (s.nOnlyHidden && !document.hidden) { if (s.nGlow) glow(); return; }
-        const msg = `生成完了 · ${rec.chars} 字 · ${rec.sec}s · ${fmt(rec.cps)} ${unitTx()}`;
+        const msg = `用时 ${secTx(rec.all || rec.sec)} · ${rec.chars} 字 · ${fmt(rec.cps)} ${unitTx()}`;
         vibrate();
         if (s.nSnd) playSound();
-        if (s.nToast) { try { toastr.info(msg, '', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } }
+        if (s.nToast) { try { toastr.info(msg, '生成完了', { timeOut: 2500, positionClass: 'toast-top-center' }); } catch (e) { } }
         if (s.nGlow) glow();
         if (s.nSys) { try { if ('Notification' in window && Notification.permission === 'granted') new Notification('酒馆', { body: msg, silent: !s.nSnd }); } catch (e) { } }
     }
@@ -162,49 +174,75 @@
     }
 
     /* ================= 悬浮球 ================= */
-    let ball = null, panel = null;
-    const IC = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16"/><path d="M6 15l4-9 4 9"/><path d="M7.4 12h5.2"/><path d="M17 8.5v6.5"/><path d="M15.2 10.3h3.6"/></svg>';
+    let ball = null, sheet = null;
+    const IC = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 13l3.5-3.5"/><path d="M10 3h4"/></svg>';
+    const ballSide = () => { const s = S(), z = +s.size || 52; const x = s.x < 0 ? vw() - z - 12 : s.x; return x + z / 2 < vw() / 2 ? 'L' : 'R'; };
     function placeBall() {
         if (!ball) return;
         const s = S(), z = +s.size || 52;
         let x = s.x, y = s.y;
         if (x < 0 || y < 0) { x = vw() - z - 12; y = Math.round(vh() * 0.55); }
         x = Math.max(4, Math.min(vw() - z - 4, x)); y = Math.max(4, Math.min(vh() - z - 4, y));
-        Object.assign(ball.style, { left: x + 'px', top: y + 'px', width: z + 'px', height: z + 'px', opacity: String(s.alpha) });
+        const pill = ball.classList.contains('sb-pill');
+        const ph = Math.min(44, Math.max(36, z - 8));
+        const st = { top: (pill ? y + (z - ph) / 2 : y) + 'px', height: (pill ? ph : z) + 'px', opacity: String(s.alpha) };
+        if (pill) {
+            // 长条：贴哪边就从哪边往里长
+            if (ballSide() === 'R') Object.assign(st, { left: 'auto', right: Math.max(4, vw() - x - z) + 'px', width: 'auto' });
+            else Object.assign(st, { left: x + 'px', right: 'auto', width: 'auto' });
+        } else Object.assign(st, { left: x + 'px', right: 'auto', width: z + 'px' });
+        Object.assign(ball.style, st);
     }
     function paint() {
         if (!ball) return;
-        const s = S(), dark = isDark(), u = img();
-        ball.classList.toggle('sb-dark', dark);
+        const s = S(), u = img();
+        const done = !run.active && run.doneAt && Date.now() - run.doneAt < 4000;
+        const pill = s.pill !== false && (run.active || done);
+        ball.classList.toggle('sb-dark', isDark());
         ball.classList.toggle('sb-run', run.active);
+        ball.classList.toggle('sb-done', !!done);
         ball.classList.toggle('sb-hasimg', !!u);
-        const face = ball.querySelector('.sb-face');
-        face.style.backgroundImage = u ? `url("${u}")` : '';
-        const num = ball.querySelector('.sb-num'), un = ball.querySelector('.sb-unit'), ic = ball.querySelector('.sb-ic');
-        let v = '';
-        if (run.active) v = run.first ? fmt(speedNow()) : '···';
-        else if (s.showIdle === 'last' && s.hist[0]) v = fmt(s.hist[0].cps);
-        num.textContent = v; un.textContent = v && v !== '···' ? unitTx() : '';
-        ball.classList.toggle('sb-hasnum', !!v);
-        ic.style.display = v || u ? 'none' : '';
-        ball.style.fontSize = Math.round((+s.size || 52) * 0.3) + 'px';
+        const wasPill = ball.classList.contains('sb-pill');
+        ball.classList.toggle('sb-pill', pill);
+        ball.querySelector('.sb-face').style.backgroundImage = u ? `url("${u}")` : '';
+        const ic = ball.querySelector('.sb-ic'), txt = ball.querySelector('.sb-txt'), pl = ball.querySelector('.sb-pl');
+        if (pill) {
+            const sec = elapsed();
+            let h;
+            if (run.active && !run.first) h = `<span class="sb-k">等待</span><b>${secTx(sec)}</b>`;
+            else {
+                const sp = run.active ? speedNow() : (s.hist[0] && s.hist[0].t >= run.doneAt - 50 ? s.hist[0].cps : speedNow());
+                h = `${done ? '<span class="sb-ok">✓</span>' : ''}<b>${secTx(sec)}</b><i></i><b>${fmt(sp)}</b><span class="sb-k">${unitTx()}</span><i></i><b>${run.len}</b><span class="sb-k">字</span>`;
+            }
+            if (pl.innerHTML !== h) pl.innerHTML = h;
+            ic.style.display = 'none'; txt.style.display = 'none';
+        } else {
+            pl.innerHTML = '';
+            let v = s.showIdle === 'last' && s.hist[0] ? fmt(s.hist[0].cps) : '';
+            ball.querySelector('.sb-num').textContent = v; ball.querySelector('.sb-unit').textContent = v ? unitTx() : '';
+            ball.classList.toggle('sb-hasnum', !!v);
+            ic.style.display = v || u ? 'none' : ''; txt.style.display = '';
+            ball.style.fontSize = Math.round((+s.size || 52) * 0.3) + 'px';
+        }
+        if (pill !== wasPill || pill) placeBall();
     }
+    let lastDrag = 0;
     function mkBall() {
         if (ball || !S().on) return;
         ball = document.createElement('div');
         ball.id = 'sb-ball';
-        ball.innerHTML = `<div class="sb-face"></div><div class="sb-ic">${IC}</div><div class="sb-txt"><b class="sb-num"></b><i class="sb-unit"></i></div><div class="sb-ring"></div>`;
+        ball.innerHTML = `<div class="sb-face"></div><div class="sb-ic">${IC}</div><div class="sb-txt"><b class="sb-num"></b><i class="sb-unit"></i></div><div class="sb-pl"></div><div class="sb-ring"></div>`;
         document.body.appendChild(ball);
         // 按下不往上传给酒馆（酒馆会把按在面板外面当成「关掉面板」）
         ['touchstart', 'mousedown'].forEach(t => ball.addEventListener(t, e => e.stopPropagation()));
         let sx = 0, sy = 0, ox = 0, oy = 0, moved = false, down = false;
         ball.addEventListener('pointerdown', e => {
             down = true; moved = false; sx = e.clientX; sy = e.clientY;
-            const r = ball.getBoundingClientRect(); ox = parseFloat(ball.style.left) || r.left; oy = parseFloat(ball.style.top) || r.top;
+            const r = ball.getBoundingClientRect(); ox = r.left; oy = r.top;
             try { ball.setPointerCapture(e.pointerId); } catch (x) { }
         });
         ball.addEventListener('pointermove', e => {
-            if (!down) return;
+            if (!down || ball.classList.contains('sb-pill')) return; // 长条时不拖
             const dx = e.clientX - sx, dy = e.clientY - sy;
             if (!moved && Math.hypot(dx, dy) < 6) return;
             moved = true; ball.classList.add('sb-drag');
@@ -218,154 +256,225 @@
                 const s = S(), z = +s.size || 52;
                 let x = parseFloat(ball.style.left), y = parseFloat(ball.style.top);
                 x = x + z / 2 < vw() / 2 ? 8 : vw() - z - 8; // 松手贴边
-                ball.style.left = x + 'px'; s.x = x; s.y = y; save();
+                s.x = x; s.y = y; save(); placeBall();
                 lastDrag = Date.now();
             }
         };
         ball.addEventListener('pointerup', up);
         ball.addEventListener('pointercancel', up);
-        ball.addEventListener('click', e => { e.stopPropagation(); if (Date.now() - lastDrag < 300) return; togglePanel(); });
+        ball.addEventListener('click', e => { e.stopPropagation(); if (Date.now() - lastDrag < 300) return; if (sheet) closeSheet(); else openSheet('home'); });
         placeBall(); paint();
     }
-    let lastDrag = 0;
-    function rmBall() { closePanel(); if (ball) { ball.remove(); ball = null; } }
+    function rmBall() { closeSheet(); if (ball) { ball.remove(); ball = null; } }
 
-    /* ================= 小面板 ================= */
-    let panelAt = 0, tab = 'pre';
-    function togglePanel() { if (panel) closePanel(); else openPanel(); }
-    function openPanel() {
-        closePanel();
-        panel = document.createElement('div');
-        panel.id = 'sb-panel';
-        panel.innerHTML = '<div class="sb-mask"></div><div class="sb-card"></div>';
-        document.body.appendChild(panel);
-        ['touchstart', 'mousedown', 'pointerdown'].forEach(t => panel.addEventListener(t, e => e.stopPropagation()));
-        panelAt = Date.now();
-        panel.querySelector('.sb-mask').addEventListener('click', () => { if (Date.now() - panelAt < 500) return; closePanel(); });
-        panel.addEventListener('click', onPanelClick);
-        panel.addEventListener('change', onPanelChange);
-        panel.addEventListener('input', onPanelInput);
-        renderPanel();
-        requestAnimationFrame(() => panel && panel.classList.add('in'));
-    }
-    function closePanel() { if (!panel) return; const p = panel; panel = null; p.classList.remove('in'); setTimeout(() => p.remove(), 450); }
-    function placeCard() {
-        if (!panel || !ball) return;
-        const card = panel.querySelector('.sb-card');
-        const W = Math.min(330, vw() - 20);
-        card.style.width = W + 'px';
-        const r = ball.getBoundingClientRect();
-        const left = r.left + r.width / 2 < vw() / 2 ? Math.min(r.right + 8, vw() - W - 10) : Math.max(10, r.left - W - 8);
-        const h = card.offsetHeight || 380;
-        const top = Math.max(10, Math.min(vh() - h - 10, r.top + r.height / 2 - h / 2));
-        card.style.left = (vw() < 380 ? (vw() - W) / 2 : left) + 'px';
-        card.style.top = top + 'px';
-    }
-    function renderPanel() {
-        if (!panel) return;
-        const s = S(), dark = isDark();
-        panel.classList.toggle('sb-dark', dark);
-        const card = panel.querySelector('.sb-card');
-        const last = s.hist[0];
-        const avg = s.hist.length ? s.hist.slice(0, 10).reduce((a, h) => a + h.cps, 0) / Math.min(10, s.hist.length) : 0;
-        const tabs = [['pre', '预设'], ['spd', '速度'], ['set', '设置']].map(([k, t]) => `<button type="button" data-tab="${k}" class="${tab === k ? 'on' : ''}">${t}</button>`).join('');
-        let body = '';
-        if (tab === 'pre') {
-            const ps = presetSel(), pr = profSel();
-            const list = (arr, kind) => arr.length ? arr.map(o => `<button type="button" class="sb-row${o.on ? ' on' : ''}" data-pick="${kind}" data-v="${esc(o.v)}"><span>${esc(o.t)}</span>${o.on ? '<em>✓</em>' : ''}</button>`).join('') : '<div class="sb-empty">没有可选的</div>';
-            body = `<input type="text" class="sb-q" placeholder="搜索名字" autocomplete="off">`
-                + (pr ? `<div class="sb-gh">连接配置</div><div class="sb-list" data-k="prof">${list(opts(pr), 'prof')}</div>` : '')
-                + `<div class="sb-gh">预设 <small>${esc(apiName(curApi()))}</small></div><div class="sb-list" data-k="pre">${list(opts(ps), 'pre')}</div>`;
-        } else if (tab === 'spd') {
-            const now = run.active ? (run.first ? `${fmt(speedNow())} ${unitTx()} · 已出 ${run.len} 字` : '等第一个字…') : '没在生成';
-            body = `<div class="sb-big"><b>${last ? fmt(last.cps) : '—'}</b><span>${unitTx()} · 上一次</span></div>`
-                + `<div class="sb-kv"><span>现在</span><b>${now}</b></div>`
-                + (last ? `<div class="sb-kv"><span>上一次</span><b>${last.chars} 字 · 出字 ${last.sec}s · 全程 ${last.all}s</b></div><div class="sb-kv"><span>等第一个字</span><b>${last.ttf}s</b></div><div class="sb-kv"><span>用的预设</span><b>${esc(last.preset || '—')}</b></div>` : '')
-                + `<div class="sb-kv"><span>最近 ${Math.min(10, s.hist.length)} 次平均</span><b>${s.hist.length ? fmt(avg) + ' ' + unitTx() : '—'}</b></div>`
-                + (s.hist.length ? `<div class="sb-gh">最近几次</div><div class="sb-hist">${s.hist.slice(0, 8).map(h => `<div><span>${new Date(h.t).toTimeString().slice(0, 5)}</span><span>${h.chars} 字</span><b>${fmt(h.cps)}</b></div>`).join('')}</div><button type="button" class="sb-lnk" data-act="clr">清空记录</button>` : '');
-        } else {
-            const sw = (k, t) => `<label class="sb-sw"><span>${t}</span><input type="checkbox" data-k="${k}" ${s[k] ? 'checked' : ''}><i></i></label>`;
-            const seg = (k, arr) => `<div class="sb-seg">${arr.map(([v, t]) => `<button type="button" data-seg="${k}" data-v="${v}" class="${String(s[k]) === String(v) ? 'on' : ''}">${t}</button>`).join('')}</div>`;
-            body = `<div class="sb-gh">悬浮球</div>`
-                + `<div class="sb-line"><span>图片</span><button type="button" class="sb-lnk" data-act="img">${img() ? '换一张' : '用自己的图片'}</button>${img() ? '<button type="button" class="sb-lnk" data-act="noimg">用回默认</button>' : ''}</div>`
-                + `<div class="sb-line"><span>大小</span><input type="range" min="36" max="80" step="2" data-k="size" value="${s.size}"><b>${s.size}</b></div>`
-                + `<div class="sb-line"><span>不透明</span><input type="range" min="0.3" max="1" step="0.02" data-k="alpha" value="${s.alpha}"><b>${Math.round(s.alpha * 100)}%</b></div>`
-                + `<div class="sb-line"><span>颜色</span>${seg('look', [['auto', '跟随'], ['light', '白'], ['dark', '黑']])}</div>`
-                + `<div class="sb-line"><span>单位</span>${seg('unit', [['cs', '字/秒'], ['tok', '约 token/秒']])}</div>`
-                + `<div class="sb-line"><span>平时显示</span>${seg('showIdle', [['last', '上次速度'], ['icon', '只要图标']])}</div>`
-                + `<div class="sb-gh">提示音（点一下就试听）</div>`
-                + sw('nSnd', '生成完响一声')
-                + `<div class="sb-snds">${Object.entries(SOUNDS).map(([k, v]) => `<button type="button" data-snd="${k}" class="${s.snd === k ? 'on' : ''}">${v[0]}</button>`).join('')}<button type="button" data-snd="custom" class="${s.snd === 'custom' ? 'on' : ''}">${hasSnd() ? '我的提示音' : '＋ 上传提示音'}</button></div>`
-                + (hasSnd() ? `<div class="sb-line"><button type="button" class="sb-lnk" data-act="sndup">换一个提示音</button><button type="button" class="sb-lnk" data-act="sndrm">删掉我的提示音</button></div>` : '')
-                + `<div class="sb-line"><span>音量</span><input type="range" min="0.05" max="1" step="0.05" data-k="vol" value="${s.vol}"><b>${Math.round(s.vol * 100)}%</b></div>`
-                + `<div class="sb-gh">震动</div><div class="sb-line">${seg('vib', Object.entries(VIBS).map(([k, v]) => [k, v[0]]))}</div>`
-                + `<div class="sb-gh">其他提醒（每个单独开关）</div>`
-                + sw('nToast', '顶部提示条') + sw('nGlow', '球闪一下') + sw('nSys', '系统通知（要先允许）') + sw('nOnlyHidden', '只在切走的时候提醒') + sw('nStopped', '手动停止也提醒')
-                + `<div class="sb-line"><button type="button" class="sb-lnk" data-act="test">试一下提醒</button><button type="button" class="sb-lnk" data-act="hide">隐藏悬浮球</button></div>`
-                + `<input type="file" accept="image/*" class="sb-file" style="display:none"><input type="file" accept="audio/*" class="sb-sndfile" style="display:none">`;
-        }
-        card.innerHTML = `<div class="sb-hd"><div class="sb-tabs">${tabs}</div><button type="button" class="sb-x" aria-label="关闭">✕</button></div><div class="sb-bd">${body}</div>`;
-        placeCard();
-        const onRow = card.querySelector('.sb-row.on');
-        if (onRow) { const L = onRow.closest('.sb-list'); if (L) L.scrollTop = Math.max(0, onRow.offsetTop - L.offsetTop - L.clientHeight / 2 + onRow.offsetHeight / 2); }
-    }
+    /* ================= 整页面板（每个功能一页） ================= */
+    const SVG = p => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+    const I = {
+        preset: SVG('<path d="M4 6h10M4 12h16M4 18h7"/><circle cx="17" cy="6" r="2"/><circle cx="14" cy="18" r="2"/>'),
+        prof: SVG('<path d="M9 7H6a4 4 0 000 8h3M15 7h3a4 4 0 010 8h-3M8 11h8"/>'),
+        speed: SVG('<circle cx="12" cy="13" r="8"/><path d="M12 13l3.5-3.5M10 3h4"/>'),
+        sound: SVG('<path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/>'),
+        vib: SVG('<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M4 8v8M20 8v8"/>'),
+        look: SVG('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>'),
+        back: SVG('<path d="M15 5l-7 7 7 7"/>'),
+        close: SVG('<path d="M6 6l12 12M18 6L6 18"/>'),
+        chev: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>',
+    };
     const apiName = a => ({ openai: '聊天补全', textgenerationwebui: '文本补全', kobold: 'KoboldAI', koboldhorde: 'AI Horde', novel: 'NovelAI' })[a] || a;
-    function onPanelClick(e) {
+    // 首页的功能格子。以后加新功能就在这里加一格、在 PAGES 里加一页
+    const MODULES = [
+        { id: 'preset', name: '预设', note: () => '点一下直接换' },
+        { id: 'prof', name: '连接配置', note: () => '点一下直接换' },
+        { id: 'speed', name: '出字记录', note: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)}` : '还没有记录'; } },
+        { id: 'sound', name: '提示音', note: () => { const s = S(); return !s.nSnd ? '已关闭' : s.snd === 'custom' ? '我的提示音' : (SOUNDS[s.snd] || SOUNDS.drop)[0]; } },
+        { id: 'vib', name: '震动', note: () => (VIBS[S().vib] || VIBS.off)[0] },
+        { id: 'look', name: '悬浮球', note: () => ({ auto: '跟随白天黑夜', light: '白色', dark: '黑色' })[S().look] || '' },
+    ];
+    const sw = (k, t, on) => `<label class="sb-cell sb-sw"><span>${t}</span><input type="checkbox" data-k="${k}" ${on ? 'checked' : ''}><i></i></label>`;
+    const seg = (k, arr, cur) => `<div class="sb-seg">${arr.map(([v, t]) => `<button type="button" data-seg="${k}" data-v="${v}" class="${String(cur) === String(v) ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+    const PAGES = {
+        home: {
+            title: () => '悬浮出字',
+            sub: () => { const h = S().hist[0]; return h ? `上次 ${secTx(h.all || h.sec)} · ${fmt(h.cps)} ${unitTx()} · ${h.chars} 字` : '生成一次就有记录了'; },
+            body: () => `<div class="sb-h2">功能</div><div class="sb-grid">${MODULES.map(m => `<button type="button" class="sb-tile" data-go="${m.id}"><span class="sb-ti">${I[m.id] || ''}</span><b>${m.name}</b><small>${esc(m.note())}</small></button>`).join('')}</div>`,
+        },
+        preset: {
+            title: () => '预设', sub: () => apiName(curApi()) + ' · 点一下直接换上',
+            body: () => listBody(opts(presetSel()), 'pre'),
+        },
+        prof: {
+            title: () => '连接配置', sub: () => '点一下直接换上',
+            body: () => profSel() ? listBody(opts(profSel()), 'prof') : '<div class="sb-card"><div class="sb-cell sb-empty">这个酒馆没有连接配置</div></div>',
+        },
+        speed: {
+            title: () => '出字记录', sub: () => { const s = S(); return s.hist.length ? `最近 ${s.hist.length} 次` : '还没有记录'; },
+            body: () => {
+                const s = S(), h = s.hist[0];
+                if (!h) return '<div class="sb-card"><div class="sb-cell sb-empty">生成一次就会记下用了多少秒</div></div>';
+                const n = Math.min(10, s.hist.length), avg = s.hist.slice(0, n).reduce((a, x) => a + x.cps, 0) / n, avgT = s.hist.slice(0, n).reduce((a, x) => a + (x.all || x.sec), 0) / n;
+                return `<div class="sb-card sb-hero"><small>上一次 · ${new Date(h.t).toTimeString().slice(0, 5)}${h.stopped ? ' · 手动停止' : ''}</small><b>${secTx(h.all || h.sec)}</b>
+<div class="sb-stats"><div><b>${fmt(h.cps)}</b><small>${unitTx()}</small></div><div><b>${h.chars}</b><small>字</small></div><div><b>${secTx(h.ttf || 0)}</b><small>等第一个字</small></div><div><b>${secTx(h.sec)}</b><small>出字用时</small></div></div></div>
+<div class="sb-h3">最近 ${n} 次平均</div><div class="sb-card"><div class="sb-cell"><span>平均用时</span><em>${secTx(avgT)}</em></div><div class="sb-cell"><span>平均速度</span><em>${fmt(avg)} ${unitTx()}</em></div></div>
+<div class="sb-h3">全部记录</div><div class="sb-card">${s.hist.map(x => `<div class="sb-cell sb-hrow"><span>${new Date(x.t).toTimeString().slice(0, 5)}</span><b>${secTx(x.all || x.sec)}</b><em>${x.chars} 字 · ${fmt(x.cps)} ${unitTx()}</em></div>`).join('')}</div>
+<button type="button" class="sb-btn sb-red" data-act="clr">清空记录</button>`;
+            },
+        },
+        sound: {
+            title: () => '提示音', sub: () => '生成完响一声 · 点一下就试听',
+            body: () => {
+                const s = S();
+                return `<div class="sb-card">${sw('nSnd', '生成完响一声', s.nSnd)}</div>
+<div class="sb-h3">声音</div><div class="sb-snds">${Object.entries(SOUNDS).map(([k, v]) => `<button type="button" data-snd="${k}" class="${s.snd === k ? 'on' : ''}">${v[0]}</button>`).join('')}<button type="button" data-snd="custom" class="${s.snd === 'custom' ? 'on' : ''}">${hasSnd() ? '我的提示音' : '＋ 上传'}</button></div>
+${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" data-act="sndup"><span>换一个我的提示音</span></button><button type="button" class="sb-cell sb-lk sb-red" data-act="sndrm"><span>删掉我的提示音</span></button></div>` : ''}
+<div class="sb-h3">音量</div><div class="sb-card"><div class="sb-cell"><input type="range" min="0.05" max="1" step="0.05" data-k="vol" value="${s.vol}"><em class="sb-rv">${Math.round(s.vol * 100)}%</em></div></div>
+<div class="sb-h3">其他提醒</div><div class="sb-card">${sw('nToast', '顶部提示条', s.nToast)}${sw('nGlow', '悬浮球闪一下', s.nGlow)}${sw('nSys', '系统通知（要先允许）', s.nSys)}${sw('nOnlyHidden', '只在切到别的 App 时提醒', s.nOnlyHidden)}${sw('nStopped', '手动停止也提醒', s.nStopped)}</div>
+<button type="button" class="sb-btn" data-act="test">试一下提醒</button><input type="file" accept="audio/*" class="sb-sndfile" style="display:none">`;
+            },
+        },
+        vib: {
+            title: () => '震动', sub: () => '生成完震一下 · 点一下就试',
+            body: () => `<div class="sb-card">${Object.entries(VIBS).map(([k, v]) => `<button type="button" class="sb-cell sb-pick${S().vib === k ? ' on' : ''}" data-vib="${k}"><span>${v[0]}</span><em>✓</em></button>`).join('')}</div><div class="sb-foot">有些手机或浏览器不支持网页震动。</div>`,
+        },
+        look: {
+            title: () => '悬浮球', sub: () => '样子、大小、显示什么',
+            body: () => {
+                const s = S();
+                return `<div class="sb-card"><button type="button" class="sb-cell sb-lk" data-act="img"><span>${img() ? '换一张图片' : '用自己的图片'}</span>${I.chev}</button>${img() ? '<button type="button" class="sb-cell sb-lk sb-red" data-act="noimg"><span>用回默认</span></button>' : ''}</div>
+<div class="sb-h3">大小</div><div class="sb-card"><div class="sb-cell"><input type="range" min="36" max="80" step="2" data-k="size" value="${s.size}"><em class="sb-rv">${s.size}</em></div></div>
+<div class="sb-h3">不透明</div><div class="sb-card"><div class="sb-cell"><input type="range" min="0.3" max="1" step="0.02" data-k="alpha" value="${s.alpha}"><em class="sb-rv">${Math.round(s.alpha * 100)}%</em></div></div>
+<div class="sb-h3">颜色</div>${seg('look', [['auto', '跟随'], ['light', '白'], ['dark', '黑']], s.look)}
+<div class="sb-h3">速度单位</div>${seg('unit', [['cs', '字/秒'], ['tok', '约 token/秒']], s.unit)}
+<div class="sb-h3">平时球上显示</div>${seg('showIdle', [['last', '上次速度'], ['icon', '只要图标']], s.showIdle)}
+<div class="sb-h3">生成时</div><div class="sb-card">${sw('pill', '展开成长条，显示秒数、速度、字数', s.pill !== false)}</div>
+<button type="button" class="sb-btn" data-act="reset">悬浮球回到右边中间</button><button type="button" class="sb-btn sb-red" data-act="hide">隐藏悬浮球</button>
+<input type="file" accept="image/*" class="sb-file" style="display:none">`;
+            },
+        },
+    };
+    function listBody(arr, kind) {
+        if (!arr.length) return '<div class="sb-card"><div class="sb-cell sb-empty">没有可选的</div></div>';
+        return `<div class="sb-search">${SVG('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>')}<input type="text" class="sb-q" placeholder="搜索名字" autocomplete="off"></div>
+<div class="sb-card">${arr.map(o => `<button type="button" class="sb-cell sb-pick${o.on ? ' on' : ''}" data-pick="${kind}" data-v="${esc(o.v)}"><span>${esc(o.t)}</span><em>✓</em></button>`).join('')}</div>`;
+    }
+
+    let stack = ['home'], openedAt = 0;
+    function openSheet(page) {
+        if (sheet) { go(page); return; }
+        stack = page && page !== 'home' ? ['home', page] : ['home'];
+        sheet = document.createElement('div');
+        sheet.id = 'sb-sheet';
+        sheet.innerHTML = `<div class="sb-mask"></div><div class="sb-pane"><div class="sb-top"><div class="sb-grab"></div><button type="button" class="sb-rb sb-back" aria-label="返回">${I.back}</button><span class="sb-sp"></span><button type="button" class="sb-rb sb-close" aria-label="关闭">${I.close}</button></div><div class="sb-scroll"><div class="sb-page"></div></div></div>`;
+        document.body.appendChild(sheet);
+        ['touchstart', 'mousedown', 'pointerdown'].forEach(t => sheet.addEventListener(t, e => e.stopPropagation()));
+        openedAt = Date.now();
+        sheet.querySelector('.sb-mask').addEventListener('click', () => { if (Date.now() - openedAt < 500) return; closeSheet(); });
+        sheet.addEventListener('click', onClick);
+        sheet.addEventListener('change', onChange);
+        sheet.addEventListener('input', onInput);
+        grabToClose();
+        renderPage();
+        requestAnimationFrame(() => requestAnimationFrame(() => sheet && sheet.classList.add('in')));
+    }
+    function closeSheet() { if (!sheet) return; const p = sheet; sheet = null; p.classList.remove('in'); setTimeout(() => p.remove(), 380); }
+    function go(page) { if (page === 'home') stack = ['home']; else if (stack[stack.length - 1] !== page) stack.push(page); renderPage('fwd'); }
+    function back() { if (stack.length > 1) { stack.pop(); renderPage('back'); } else closeSheet(); }
+    function renderPage(dir) {
+        if (!sheet) return;
+        const id = stack[stack.length - 1], P = PAGES[id] || PAGES.home;
+        sheet.classList.toggle('sb-dark', isDark());
+        sheet.classList.toggle('sb-sub', stack.length > 1);
+        const pg = sheet.querySelector('.sb-page');
+        pg.innerHTML = `<h1 class="sb-h1">${esc(P.title())}</h1><div class="sb-subt">${esc(P.sub())}</div>${P.body()}`;
+        pg.dataset.page = id;
+        sheet.querySelector('.sb-scroll').scrollTop = 0;
+        if (dir) { pg.classList.remove('sb-fwd', 'sb-bk'); void pg.offsetWidth; pg.classList.add(dir === 'back' ? 'sb-bk' : 'sb-fwd'); }
+        const on = pg.querySelector('.sb-pick.on[data-pick]');
+        if (on) { const sc = sheet.querySelector('.sb-scroll'); sc.scrollTop = Math.max(0, on.offsetTop - sc.clientHeight / 2); }
+    }
+    // 只刷新当前页的内容，滚动位置不变（不会点一下就跳走）
+    function refreshPage() {
+        if (!sheet) return;
+        const sc = sheet.querySelector('.sb-scroll'), top = sc.scrollTop, id = stack[stack.length - 1];
+        if (id === 'preset' || id === 'prof') return; // 列表页不打断搜索
+        const P = PAGES[id] || PAGES.home, pg = sheet.querySelector('.sb-page');
+        pg.innerHTML = `<h1 class="sb-h1">${esc(P.title())}</h1><div class="sb-subt">${esc(P.sub())}</div>${P.body()}`;
+        sc.scrollTop = top;
+    }
+    function grabToClose() {
+        const top = sheet.querySelector('.sb-top'), pane = sheet.querySelector('.sb-pane');
+        let y0 = 0, dy = 0, on = false;
+        top.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; on = true; y0 = e.clientY; dy = 0; pane.style.transition = 'none'; try { top.setPointerCapture(e.pointerId); } catch (x) { } });
+        top.addEventListener('pointermove', e => { if (!on) return; dy = Math.max(0, e.clientY - y0); pane.style.transform = `translateY(${dy}px)`; });
+        const end = () => { if (!on) return; on = false; pane.style.transition = ''; pane.style.transform = ''; if (dy > 90) closeSheet(); };
+        top.addEventListener('pointerup', end); top.addEventListener('pointercancel', end);
+    }
+    function onClick(e) {
         const t = e.target.closest('button');
-        if (!t) return;
+        if (!t || !sheet) return;
         const d = t.dataset, s = S();
-        if (t.classList.contains('sb-x')) { closePanel(); return; }
-        if (d.tab) { tab = d.tab; renderPanel(); return; }
+        if (Date.now() - openedAt < 450) return; // 刚打开时手机补发的那一下点击不算
+        if (t.classList.contains('sb-close')) { closeSheet(); return; }
+        if (t.classList.contains('sb-back')) { back(); return; }
+        if (d.go) { go(d.go); return; }
         if (d.pick) {
-            if (Date.now() - panelAt < 450) return; // 刚打开时手机补发的点击不算选择
-            choose(d.pick === 'prof' ? profSel() : presetSel(), d.v);
-            setTimeout(renderPanel, 400); setTimeout(renderPanel, 1500);
-            try { toastr.success((d.pick === 'prof' ? '连接配置：' : '预设：') + t.textContent.replace('✓', '').trim(), '', { timeOut: 1500, positionClass: 'toast-top-center' }); } catch (x) { }
+            const sel = d.pick === 'prof' ? profSel() : presetSel();
+            choose(sel, d.v);
+            const name = t.querySelector('span').textContent;
+            try { toastr.success(name, d.pick === 'prof' ? '已换连接配置' : '已换预设', { timeOut: 1500, positionClass: 'toast-top-center' }); } catch (x) { }
+            closeSheet(); // 选了就直接用，不再停在列表上
             return;
         }
-        if (d.seg) { s[d.seg] = d.v; save(); paint(); renderPanel(); if (d.seg === 'vib') vibrate(d.v); return; }
-        if (d.snd) {
-            if (d.snd === 'custom' && !hasSnd()) { panel.querySelector('.sb-sndfile').click(); return; }
-            s.snd = d.snd; save(); playSound(d.snd); panel.querySelectorAll('[data-snd]').forEach(b => b.classList.toggle('on', b === t)); return;
+        if (d.seg) {
+            s[d.seg] = d.v; save();
+            t.parentNode.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === t));
+            if (d.seg === 'look') sheet.classList.toggle('sb-dark', isDark());
+            paint(); return;
         }
-        if (d.act === 'sndup') { panel.querySelector('.sb-sndfile').click(); return; }
-        if (d.act === 'sndrm') { try { localStorage.removeItem(SNDK); } catch (x) { } if (s.snd === 'custom') s.snd = 'drop'; save(); renderPanel(); return; }
-        if (d.act === 'clr') { s.hist = []; save(); paint(); renderPanel(); return; }
-        if (d.act === 'test') { notify({ chars: 123, sec: 4.2, cps: 29.3 }); return; }
-        if (d.act === 'hide') { s.on = false; save(); syncSettingsBox(); rmBall(); try { toastr.info('悬浮球已隐藏，扩展面板「悬浮出字」或魔法棒里可以再打开', '', { timeOut: 3000 }); } catch (x) { } return; }
-        if (d.act === 'noimg') { try { localStorage.removeItem(IMGK); } catch (x) { } paint(); renderPanel(); return; }
-        if (d.act === 'img') { panel.querySelector('.sb-file').click(); return; }
+        if (d.vib) { s.vib = d.vib; save(); vibrate(d.vib); t.parentNode.querySelectorAll('[data-vib]').forEach(b => b.classList.toggle('on', b === t)); return; }
+        if (d.snd) {
+            if (d.snd === 'custom' && !hasSnd()) { sheet.querySelector('.sb-sndfile').click(); return; }
+            s.snd = d.snd; save(); playSound(d.snd);
+            sheet.querySelectorAll('[data-snd]').forEach(b => b.classList.toggle('on', b === t)); return;
+        }
+        if (d.act === 'clr') { s.hist = []; save(); paint(); refreshPage(); return; }
+        if (d.act === 'test') { notify({ chars: 186, sec: 8.1, all: 9.4, cps: 23 }); return; }
+        if (d.act === 'reset') { s.x = -1; s.y = -1; save(); placeBall(); return; }
+        if (d.act === 'hide') { s.on = false; save(); syncSettingsBox(); rmBall(); try { toastr.info('悬浮球已隐藏，魔法棒里的「悬浮出字」可以再打开', '', { timeOut: 3000 }); } catch (x) { } return; }
+        if (d.act === 'noimg') { try { localStorage.removeItem(IMGK); } catch (x) { } paint(); refreshPage(); return; }
+        if (d.act === 'img') { sheet.querySelector('.sb-file').click(); return; }
+        if (d.act === 'sndup') { sheet.querySelector('.sb-sndfile').click(); return; }
+        if (d.act === 'sndrm') { try { localStorage.removeItem(SNDK); } catch (x) { } if (s.snd === 'custom') s.snd = 'drop'; save(); refreshPage(); return; }
     }
-    function onPanelChange(e) {
+    function onChange(e) {
         const t = e.target, s = S();
         if (t.classList.contains('sb-file')) {
             const f = t.files && t.files[0]; if (!f) return;
-            shrink(f, u => { try { localStorage.setItem(IMGK, u); } catch (x) { try { toastr.error('图片太大，存不下'); } catch (y) { } return; } paint(); renderPanel(); });
+            shrink(f, u => { try { localStorage.setItem(IMGK, u); } catch (x) { try { toastr.error('图片太大，存不下'); } catch (y) { } return; } paint(); refreshPage(); });
             return;
         }
         if (t.classList.contains('sb-sndfile')) {
             const f = t.files && t.files[0]; if (!f) return;
             if (f.size > 1.5 * 1024 * 1024) { try { toastr.error('提示音太大了，换一个 1.5MB 以内的短音频'); } catch (x) { } return; }
             const r = new FileReader();
-            r.onload = () => { try { localStorage.setItem(SNDK, r.result); } catch (x) { try { toastr.error('存不下，换一个更短的音频'); } catch (y) { } return; } s.snd = 'custom'; save(); renderPanel(); playSound('custom'); };
+            r.onload = () => { try { localStorage.setItem(SNDK, r.result); } catch (x) { try { toastr.error('存不下，换一个更短的音频'); } catch (y) { } return; } s.snd = 'custom'; save(); refreshPage(); playSound('custom'); };
             r.readAsDataURL(f);
             return;
         }
         if (t.type === 'checkbox' && t.dataset.k) {
-            s[t.dataset.k] = t.checked; save();
+            s[t.dataset.k] = t.checked; save(); paint();
             if (t.dataset.k === 'nSys' && t.checked && 'Notification' in window && Notification.permission === 'default') { try { Notification.requestPermission(); } catch (x) { } }
         }
     }
-    function onPanelInput(e) {
+    function onInput(e) {
         const t = e.target, s = S();
         if (t.classList.contains('sb-q')) {
             const q = t.value.trim().toLowerCase();
-            panel.querySelectorAll('.sb-row').forEach(r => { r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none'; });
+            sheet.querySelectorAll('.sb-pick[data-pick]').forEach(r => { r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none'; });
             return;
         }
         if (t.type === 'range' && t.dataset.k) {
             s[t.dataset.k] = +t.value; save();
-            const b = t.parentNode.querySelector('b'); if (b) b.textContent = (t.dataset.k === 'alpha' || t.dataset.k === 'vol') ? Math.round(t.value * 100) + '%' : t.value;
+            const b = t.parentNode.querySelector('.sb-rv'); if (b) b.textContent = (t.dataset.k === 'alpha' || t.dataset.k === 'vol') ? Math.round(t.value * 100) + '%' : t.value;
             placeBall(); paint();
         }
     }
@@ -410,7 +519,7 @@
     // 魔法棒那条：在最外层接住（别的插件拦截菜单点击也不影响）；打开后补发的那一下点击吞掉
     let itemAt = 0, ghostUntil = 0;
     function onItem(e) {
-        if (e.type === 'click' && Date.now() < ghostUntil && e.target.closest && e.target.closest('#sb-panel')) { e.preventDefault(); e.stopPropagation(); ghostUntil = 0; return; }
+        if (e.type === 'click' && Date.now() < ghostUntil && e.target.closest && e.target.closest('#sb-sheet')) { e.preventDefault(); e.stopPropagation(); ghostUntil = 0; return; }
         const t = e.target && e.target.closest && e.target.closest('#sb-item');
         if (!t) return;
         e.preventDefault(); e.stopPropagation();
@@ -419,7 +528,7 @@
         const menu = document.getElementById('extensionsMenu');
         try { if (window.jQuery) jQuery(menu).fadeOut(120); else menu.style.display = 'none'; } catch (x) { }
         const s = S(); if (!s.on) { s.on = true; save(); syncSettingsBox(); }
-        mkBall(); openPanel();
+        mkBall(); openSheet('home');
     }
     window.addEventListener('pointerup', onItem, true);
     window.addEventListener('click', onItem, true);
@@ -433,12 +542,12 @@
             ES.on(ET.STREAM_TOKEN_RECEIVED || 'stream_token_received', onToken);
             ES.on(ET.GENERATION_STOPPED || 'generation_stopped', onStopped);
             ES.on(ET.GENERATION_ENDED || 'generation_ended', onEnded);
-            ['chat_id_changed', ET.SETTINGS_UPDATED, ET.PRESET_CHANGED, ET.CONNECTION_PROFILE_LOADED].filter(Boolean).forEach(ev => { try { ES.on(ev, () => { paint(); if (panel) setTimeout(renderPanel, 200); }); } catch (x) { } });
+            ['chat_id_changed', ET.SETTINGS_UPDATED, ET.PRESET_CHANGED, ET.CONNECTION_PROFILE_LOADED].filter(Boolean).forEach(ev => { try { ES.on(ev, () => { paint(); if (sheet) setTimeout(refreshPage, 200); }); } catch (x) { } });
         }
         mkBall(); settingsBox(); wandItem();
-        window.addEventListener('resize', () => { placeBall(); placeCard(); });
+        window.addEventListener('resize', () => { placeBall(); });
         let n = 0; const t = setInterval(() => { settingsBox(); wandItem(); if (ball && !ball.isConnected) { ball = null; mkBall(); } if (++n % 5 === 0) paint(); }, 1000);
-        window.SpeedBall = { open: openPanel, close: closePanel, notify, run };
+        window.SpeedBall = { open: openSheet, close: closeSheet, notify, run };
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();
