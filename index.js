@@ -1,4 +1,5 @@
 // 悬浮出字 · SillyTavern 前端扩展
+// 1.8.0：默认只在出字时显示，出完显示 4 秒后自动消失，不挡屏幕（悬浮球页可关）。
 // 屏幕上一颗简约悬浮球（1.5.0：卡住自动重试、今日统计、生成控制手势）：生成时拉长成一条，显示用了几秒、每秒出多少字、出了多少字；点一下打开整页面板，每个功能一页；
 // 球可以换成自己的图片；生成完提醒（震动 / 叮一声 / 提示条 / 球闪一下，每个单独开关）。
 (() => {
@@ -14,6 +15,7 @@
         unit: 'cs',                  // cs 字/秒 · tok 约 token/秒
         showIdle: 'sec',             // 不生成时球上显示：sec 上次用了几秒 / last 上次速度 / icon 只显示图标
         pill: true,                  // 生成时展开成长条（秒数 · 速度 · 字数）
+        autoHide: true,              // 1.8.0：只在出字时显示，出完自动消失
         pic: '',                     // 球上的图片：'' / p0~p7 内置 / custom 上传的 / url 链接
         rtOn: false, rtWait: 60, rtMin: 20, rtEmpty: true, rtShort: true, rtErr: true, rtMax: 2, rtFb: '', // 卡住自动重试
         days: {},                    // 每天的统计 {日期: {n, chars, sec, h:[24 小时的字数]}}
@@ -320,6 +322,7 @@
         ball.classList.toggle('sb-hasimg', !!u);
         const wasPill = ball.classList.contains('sb-pill');
         ball.classList.toggle('sb-pill', pill);
+        ball.classList.toggle('sb-away', s.autoHide !== false && !run.active && !done && !ball.classList.contains('sb-drag'));
         ball.querySelector('.sb-face').style.backgroundImage = u ? `url("${u}")` : '';
         const ic = ball.querySelector('.sb-ic'), txt = ball.querySelector('.sb-txt'), pl = ball.querySelector('.sb-pl');
         if (pill) {
@@ -581,6 +584,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
 <div class="sb-h3">颜色</div>${seg('look', [['auto', '跟随'], ['light', '白'], ['dark', '黑']], s.look)}
 <div class="sb-h3">速度单位</div>${seg('unit', [['cs', '字/秒'], ['tok', '约 token/秒']], s.unit)}
 <div class="sb-h3">平时球上显示</div>${seg('showIdle', [['sec', '上次秒数'], ['last', '上次速度'], ['icon', '只要图标']], s.showIdle)}
+<div class="sb-h3">显示</div><div class="sb-card">${sw('autoHide', '只在出字时显示，出完自动消失（面板从魔法棒里打开）', s.autoHide !== false)}</div>
 <div class="sb-h3">生成时</div><div class="sb-card">${sw('pill', '展开成长条，显示秒数、速度、字数', s.pill !== false)}</div>
 <button type="button" class="sb-btn" data-act="reset">悬浮球回到右边中间</button><button type="button" class="sb-btn sb-red" data-act="hide">隐藏悬浮球</button>`;
             },
