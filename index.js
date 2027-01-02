@@ -322,7 +322,11 @@
         ball.classList.toggle('sb-hasimg', !!u);
         const wasPill = ball.classList.contains('sb-pill');
         ball.classList.toggle('sb-pill', pill);
-        ball.classList.toggle('sb-away', s.autoHide !== false && !run.active && !done && !ball.classList.contains('sb-drag'));
+        const away = s.autoHide !== false && !run.active && !done && !ball.classList.contains('sb-drag');
+        ball.classList.toggle('sb-away', away);
+        // 不靠 CSS（手机缓存旧 CSS 时也能藏）：直接写在元素上
+        ball.style.setProperty('visibility', away ? 'hidden' : 'visible', 'important');
+        ball.style.setProperty('pointer-events', away ? 'none' : 'auto', 'important');
         ball.querySelector('.sb-face').style.backgroundImage = u ? `url("${u}")` : '';
         const ic = ball.querySelector('.sb-ic'), txt = ball.querySelector('.sb-txt'), pl = ball.querySelector('.sb-pl');
         if (pill) {
@@ -824,7 +828,7 @@ ${hasSnd() ? `<div class="sb-card"><button type="button" class="sb-cell sb-lk" d
             ES.on(ET.GENERATION_ENDED || 'generation_ended', onEnded);
             ['chat_id_changed', ET.SETTINGS_UPDATED, ET.PRESET_CHANGED, ET.CONNECTION_PROFILE_LOADED].filter(Boolean).forEach(ev => { try { ES.on(ev, () => { paint(); if (sheet) setTimeout(refreshPage, 200); }); } catch (x) { } });
         }
-        mkBall(); settingsBox(); wandItem();
+        mkBall(); paint(); settingsBox(); wandItem();
         window.addEventListener('resize', () => { placeBall(); });
         let n = 0; const t = setInterval(() => { settingsBox(); wandItem(); if (ball && !ball.isConnected) { ball = null; mkBall(); } if (++n % 5 === 0) paint(); }, 1000);
         window.SpeedBall = { open: openSheet, close: closeSheet, notify, run };
